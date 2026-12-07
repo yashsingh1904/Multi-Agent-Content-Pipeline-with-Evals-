@@ -33,6 +33,7 @@ _transport: httpx.BaseTransport | None = None
 _bucket_lock = threading.Lock()
 _bucket: TokenBucket | None = None
 _bucket_rpm: int | None = None
+_call_context = threading.local()
 
 
 class LLMValidationError(Exception):
@@ -81,6 +82,17 @@ def set_transport(transport: httpx.BaseTransport | None) -> None:
     """Inject an HTTP transport (or None to restore default) for testing."""
     global _transport
     _transport = transport
+
+
+def set_run_id(run_id: str | None) -> None:
+    """Set the current thread's active run_id for structured LLM log lines."""
+    _call_context.run_id = run_id
+
+
+def get_last_call_meta() -> dict[str, Any] | None:
+    """Return metadata from the most recent call_llm invocation on this thread."""
+    meta = getattr(_call_context, "last_meta", None)
+    return dict(meta) if meta is not None else None
 
 
 def _get_rate_limiter(requests_per_minute: int) -> TokenBucket:
@@ -267,18 +279,19 @@ def _log_call(
     cache_hit: bool,
 ) -> None:
     latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
-    logger.info(
-        json.dumps(
-            {
-                "model": model,
-                "latency_ms": latency_ms,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "retries_used": retries_used,
-                "cache_hit": cache_hit,
-            }
-        )
-    )
+    payload: dict[str, Any] = {
+        "model": model,
+        "latency_ms": latency_ms,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "retries_used": retries_used,
+        "cache_hit": cache_hit,
+    }
+    run_id = getattr(_call_context, "run_id", None)
+    if run_id is not None:
+        payload["run_id"] = run_id
+    _call_context.last_meta = dict(payload)
+    logger.info(json.dumps(payload))
 
 
 def call_llm(

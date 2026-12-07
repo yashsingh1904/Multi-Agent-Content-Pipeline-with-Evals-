@@ -1,3 +1,6 @@
-.cache/
-
 .env
+.venv
+.cache/
+evals/results/
+evals/human/
+__pycache__/

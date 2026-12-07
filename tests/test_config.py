@@ -35,6 +35,8 @@ def test_load_settings_reads_values_from_env_file(tmp_path: Path) -> None:
     assert settings.max_rounds == 3
     assert settings.critic_model == "llama-3.3-70b-versatile"
     assert settings.judge_model_2 is None
+    assert settings.max_concurrent_runs == 2
+    assert settings.log_content is False
 
 
 def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
@@ -55,6 +57,8 @@ def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
                 "MAX_SOURCE_CHARS=5000",
                 "PASS_SCORE=9",
                 "MAX_ROUNDS=4",
+                "MAX_CONCURRENT_RUNS=5",
+                "LOG_CONTENT=true",
             ]
         ),
         encoding="utf-8",
@@ -72,6 +76,8 @@ def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
     assert settings.max_source_chars == 5000
     assert settings.pass_score == 9
     assert settings.max_rounds == 4
+    assert settings.max_concurrent_runs == 5
+    assert settings.log_content is True
 
 
 def test_load_settings_rejects_invalid_structured_mode(tmp_path: Path) -> None:

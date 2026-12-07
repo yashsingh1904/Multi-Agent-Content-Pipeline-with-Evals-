@@ -31,6 +31,8 @@ class Settings(BaseModel):
     max_source_chars: int = Field(default=20_000, alias="MAX_SOURCE_CHARS", gt=0)
     pass_score: int = Field(default=8, alias="PASS_SCORE", ge=1, le=10)
     max_rounds: int = Field(default=3, alias="MAX_ROUNDS", ge=1)
+    max_concurrent_runs: int = Field(default=2, alias="MAX_CONCURRENT_RUNS", gt=0)
+    log_content: bool = Field(default=False, alias="LOG_CONTENT")
 
     @field_validator("judge_model_2", mode="before")
     @classmethod
@@ -57,6 +59,8 @@ _OPTIONAL_KEYS = (
     "MAX_SOURCE_CHARS",
     "PASS_SCORE",
     "MAX_ROUNDS",
+    "MAX_CONCURRENT_RUNS",
+    "LOG_CONTENT",
 )
 
 

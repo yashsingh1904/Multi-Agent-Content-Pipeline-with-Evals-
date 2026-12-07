@@ -16,6 +16,8 @@ from app.llm import (
     LLMValidationError,
     TokenBucket,
     call_llm,
+    get_last_call_meta,
+    set_run_id,
     set_transport,
 )
 from app.smoke import main as smoke_main
@@ -423,3 +425,43 @@ def test_smoke_main_prints_result_latency_and_tokens(
     assert "Latency (ms):" in out
     assert "prompt_tokens=12" in out
     assert "completion_tokens=3" in out
+
+
+def test_get_last_call_meta_and_run_id_in_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(
+                '{"answer": "ok", "score": 5}',
+                prompt_tokens=11,
+                completion_tokens=7,
+            ),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    set_run_id("run-abc-123")
+    try:
+        with caplog.at_level(logging.INFO, logger="app.llm"):
+            call_llm("Prompt meta", SampleOutput)
+            meta_miss = get_last_call_meta()
+            call_llm("Prompt meta", SampleOutput)
+            meta_hit = get_last_call_meta()
+    finally:
+        set_run_id(None)
+
+    assert meta_miss is not None
+    assert meta_miss["prompt_tokens"] == 11
+    assert meta_miss["completion_tokens"] == 7
+    assert meta_miss["retries_used"] == 0
+    assert meta_miss["cache_hit"] is False
+    assert meta_miss["run_id"] == "run-abc-123"
+
+    assert meta_hit is not None
+    assert meta_hit["cache_hit"] is True
+    assert meta_hit["prompt_tokens"] == 0
+    assert meta_hit["run_id"] == "run-abc-123"
+
+    logs = [json.loads(r.message) for r in caplog.records if r.name == "app.llm"]
+    assert all(entry["run_id"] == "run-abc-123" for entry in logs)

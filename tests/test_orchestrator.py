@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -349,3 +350,72 @@ def test_run_pipeline_cli_prints_best_draft_and_round_summary(
     assert "Best Final Title" in output
     assert "Round 1: score=6, issues=1, latency_ms=" in output
     assert "Round 2: score=9, issues=0, latency_ms=" in output
+
+
+def test_orchestrator_records_stage_logs_and_respects_log_content(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    draft = Draft(
+        title="Secret Draft Title",
+        body="Widget 2.0 launched in May for 1,200 users with 25% better battery and 24 hours.",
+    )
+    report = CriticReport(score=9, issues=[])
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft.model_dump_json(),
+        report.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    with caplog.at_level(logging.INFO, logger="app.orchestrator"):
+        state = run_pipeline("CONFIDENTIAL_SOURCE_TEXT", run_id="run-log-test")
+
+    assert [s.name for s in state.stage_logs] == [
+        "extract",
+        "outline",
+        "draft",
+        "critique",
+    ]
+    assert all(s.tokens == 30 for s in state.stage_logs)
+    assert all(s.retries_used == 0 for s in state.stage_logs)
+    assert state.stage_logs[-1].score == 9
+    assert state.stage_logs[-1].round == 1
+
+    orch_logs = [
+        json.loads(r.message)
+        for r in caplog.records
+        if r.name == "app.orchestrator"
+    ]
+    assert len(orch_logs) == 5  # 4 stages + 1 summary
+    assert all(entry["run_id"] == "run-log-test" for entry in orch_logs)
+    assert orch_logs[-1]["stage"] == "summary"
+    assert orch_logs[-1]["tokens"] == 120
+    assert orch_logs[-1]["score"] == 9
+    assert orch_logs[-1]["round"] == 1
+    raw_logs = "\n".join(r.message for r in caplog.records)
+    assert "CONFIDENTIAL_SOURCE_TEXT" not in raw_logs
+    assert "Secret Draft Title" not in raw_logs
+
+    # Now enable LOG_CONTENT=true
+    _write_env(tmp_path, LOG_CONTENT="true")
+    caplog.clear()
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft.model_dump_json(),
+        report.model_dump_json(),
+    ]
+    with caplog.at_level(logging.INFO, logger="app.orchestrator"):
+        run_pipeline("CONFIDENTIAL_SOURCE_TEXT", run_id="run-log-content")
+
+    raw_logs_with_content = "\n".join(r.message for r in caplog.records)
+    assert "CONFIDENTIAL_SOURCE_TEXT" in raw_logs_with_content
+    assert "Secret Draft Title" in raw_logs_with_content

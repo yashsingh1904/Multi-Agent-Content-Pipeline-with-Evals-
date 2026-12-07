@@ -42,12 +42,23 @@ class CriticReport(BaseModel):
     issues: list[Issue]
 
 
+class StageLog(BaseModel):
+    name: str
+    latency_ms: float
+    retries_used: int
+    tokens: int
+    cache_hit: bool
+    round: int | None = None
+    score: int | None = None
+
+
 class PipelineState(BaseModel):
     source: str
     facts: Facts | None = None
     outline: Outline | None = None
     drafts: list[Draft] = []
     reports: list[CriticReport] = []
+    stage_logs: list[StageLog] = []
     round: int = 0
     stop_reason: str | None = None  # "passed" | "max_rounds"
     best_index: int | None = None
