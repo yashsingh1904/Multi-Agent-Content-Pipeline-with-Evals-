@@ -1,0 +1,18 @@
+Introducing PulseDesk 2.0 -- the most powerful help desk platform ever built!!!
+
+We're thrilled to announce PulseDesk 2.0, now with AI-powered ticket sorting, a redesigned
+dashboard, and faster search. Early testers saw first-response times drop by 35%, and
+search is now "up to 3x faster" (results vary).
+
+What's new:
+- Smart Sorting: tickets are automatically labeled as billing, bug, or feature request.
+  Accuracy was 91% in our internal tests (not independently verified).
+- New dashboard with dark mode.
+- Slack integration (beta, available to Business and Enterprise plans only).
+- Mobile app is coming soon, no date yet.
+
+Pricing: the Starter plan stays at $19 per agent per month. Business goes up from $39 to
+$49. Enterprise is custom. Existing customers keep the old price until January.
+
+Note: Smart Sorting is currently English only. Support for Hindi and Spanish is planned for
+later this year. PulseDesk is trusted by thousands of teams worldwide.

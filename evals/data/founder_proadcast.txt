@@ -1,0 +1,18 @@
+so, um, yeah, the first hire. honestly I got it wrong. we were like four people, me, Arjun,
+and two interns, and I thought okay we need a senior person, someone who's, you know,
+done this before. so we hired this guy from a big company, paid him way more than we
+could afford, around 40 percent more than I was paying myself.
+
+and it, like, did not work. not because he was bad! he was great at what he did. but he
+needed process, he needed a roadmap, and we had nothing, we were changing direction every
+two weeks. he left after five months. that cost us, I don't know, probably 8 lakh rupees
+all in, plus the time.
+
+the next hire was a fresher, Neha, straight out of college. she was hungry, she didn't
+care that nothing was defined. she shipped our first payment integration in three weeks.
+three weeks! and she's still with us, she runs the whole backend now.
+
+so what I'd say is, at the very early stage, hire for adaptability, not experience. but,
+and this is important, that changes later. when we hit 30 people we needed the senior
+folks, and by then we had some structure for them. so it's not that experience is bad.
+it's about timing.

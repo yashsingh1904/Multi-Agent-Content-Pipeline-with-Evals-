@@ -27,3 +27,25 @@ class Outline(BaseModel):
 class Draft(BaseModel):
     title: str
     body: str
+
+
+class Issue(BaseModel):
+    type: str  # "faithfulness" | "coverage" | "tone" | "clarity"
+    description: str
+    quote: str  # the exact problem text from the draft
+
+
+class CriticReport(BaseModel):
+    score: int  # 1-10
+    issues: list[Issue]
+
+
+class PipelineState(BaseModel):
+    source: str
+    facts: Facts | None = None
+    outline: Outline | None = None
+    drafts: list[Draft] = []
+    reports: list[CriticReport] = []
+    round: int = 0
+    stop_reason: str | None = None  # "passed" | "max_rounds"
+    best_index: int | None = None
