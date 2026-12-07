@@ -26,6 +26,7 @@ class Settings(BaseModel):
         default="json_schema",
         alias="STRUCTURED_MODE",
     )
+    max_source_chars: int = Field(default=20_000, alias="MAX_SOURCE_CHARS", gt=0)
 
 
 _OPTIONAL_KEYS = (
@@ -34,6 +35,7 @@ _OPTIONAL_KEYS = (
     "REQUESTS_PER_MINUTE",
     "CACHE_ENABLED",
     "STRUCTURED_MODE",
+    "MAX_SOURCE_CHARS",
 )
 
 

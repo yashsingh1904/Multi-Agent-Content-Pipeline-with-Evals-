@@ -30,6 +30,7 @@ def test_load_settings_reads_values_from_env_file(tmp_path: Path) -> None:
     assert settings.requests_per_minute == 20
     assert settings.cache_enabled is True
     assert settings.structured_mode == "json_schema"
+    assert settings.max_source_chars == 20_000
 
 
 def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
@@ -45,6 +46,7 @@ def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
                 "REQUESTS_PER_MINUTE=10",
                 "CACHE_ENABLED=false",
                 "STRUCTURED_MODE=json_object",
+                "MAX_SOURCE_CHARS=5000",
             ]
         ),
         encoding="utf-8",
@@ -57,6 +59,7 @@ def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
     assert settings.requests_per_minute == 10
     assert settings.cache_enabled is False
     assert settings.structured_mode == "json_object"
+    assert settings.max_source_chars == 5000
 
 
 def test_load_settings_rejects_invalid_structured_mode(tmp_path: Path) -> None:
