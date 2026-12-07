@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Settings(BaseModel):
@@ -17,6 +17,7 @@ class Settings(BaseModel):
     groq_api_key: str = Field(alias="GROQ_API_KEY", min_length=1)
     pipeline_model: str = Field(alias="PIPELINE_MODEL", min_length=1)
     judge_model: str = Field(alias="JUDGE_MODEL", min_length=1)
+    judge_model_2: str | None = Field(default=None, alias="JUDGE_MODEL_2")
     critic_model: str = Field(default="", alias="CRITIC_MODEL")
 
     max_validation_retries: int = Field(default=2, alias="MAX_VALIDATION_RETRIES", ge=0)
@@ -31,6 +32,13 @@ class Settings(BaseModel):
     pass_score: int = Field(default=8, alias="PASS_SCORE", ge=1, le=10)
     max_rounds: int = Field(default=3, alias="MAX_ROUNDS", ge=1)
 
+    @field_validator("judge_model_2", mode="before")
+    @classmethod
+    def _empty_judge2_to_none(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        return str(value).strip()
+
     @model_validator(mode="after")
     def _default_critic_model(self) -> "Settings":
         if not self.critic_model:
@@ -39,6 +47,7 @@ class Settings(BaseModel):
 
 
 _OPTIONAL_KEYS = (
+    "JUDGE_MODEL_2",
     "CRITIC_MODEL",
     "MAX_VALIDATION_RETRIES",
     "MAX_BACKOFF_RETRIES",

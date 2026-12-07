@@ -34,6 +34,7 @@ def test_load_settings_reads_values_from_env_file(tmp_path: Path) -> None:
     assert settings.pass_score == 8
     assert settings.max_rounds == 3
     assert settings.critic_model == "llama-3.3-70b-versatile"
+    assert settings.judge_model_2 is None
 
 
 def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
@@ -44,6 +45,7 @@ def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
                 "GROQ_API_KEY=gsk_test_key",
                 "PIPELINE_MODEL=llama-3.3-70b-versatile",
                 "JUDGE_MODEL=llama-3.1-8b-instant",
+                "JUDGE_MODEL_2=llama-3.3-70b-versatile",
                 "CRITIC_MODEL=llama-3.1-70b-specdec",
                 "MAX_VALIDATION_RETRIES=3",
                 "MAX_BACKOFF_RETRIES=5",
@@ -60,6 +62,7 @@ def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
 
     settings = load_settings(env_file)
 
+    assert settings.judge_model_2 == "llama-3.3-70b-versatile"
     assert settings.critic_model == "llama-3.1-70b-specdec"
     assert settings.max_validation_retries == 3
     assert settings.max_backoff_retries == 5

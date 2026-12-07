@@ -1,4 +1,6 @@
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, Field
 
 
 class Entity(BaseModel):
@@ -49,3 +51,16 @@ class PipelineState(BaseModel):
     round: int = 0
     stop_reason: str | None = None  # "passed" | "max_rounds"
     best_index: int | None = None
+
+
+class JudgeScore(BaseModel):
+    faithfulness: int = Field(ge=1, le=5)
+    coverage: int = Field(ge=1, le=5)
+    tone: int = Field(ge=1, le=5)
+    clarity: int = Field(ge=1, le=5)
+    reason: str
+
+
+class PairwiseResult(BaseModel):
+    winner: Literal["A", "B", "tie"]
+    reason: str

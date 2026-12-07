@@ -1,3 +1,4 @@
+from app.checks import validate_source_length
 from app.config import load_settings
 from app.llm import call_llm
 from app.schemas import Facts
@@ -14,18 +15,10 @@ EXTRACT_PROMPT = (
 )
 
 
-def _validate_source_length(source: str, max_source_chars: int) -> None:
-    if len(source) > max_source_chars:
-        raise ValueError(
-            f"Source length ({len(source)} chars) exceeds "
-            f"MAX_SOURCE_CHARS ({max_source_chars})."
-        )
-
-
 def extract(source: str) -> Facts:
     """Extract structured Facts strictly from the provided source text."""
     settings = load_settings()
-    _validate_source_length(source, settings.max_source_chars)
+    validate_source_length(source, settings.max_source_chars)
     prompt = EXTRACT_PROMPT.format(source=source)
     return call_llm(
         prompt=prompt,
