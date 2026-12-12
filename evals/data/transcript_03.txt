@@ -1,0 +1,11 @@
+Hey, welcome back to the Maker Bench podcast! Today I'm chatting with Farah about building her tabletop coffee roaster, uh, the RoastCube Mini. So, Farah, tell us—how long did the prototype actually take?
+
+Farah: Oh man, uh, way longer than I expected. I originally budgeted 4 months, right? Ended up taking 11 months and something like 9 burnt heating coils before the airflow behaved. The main issue was, like, chaff getting stuck near the exhaust thermistor and throwing off readings by 15 degrees Celsius.
+
+Host: Fifteen degrees! That'll scorch a light roast fast.
+
+Farah: Totally, yeah. Once we added a removable stainless mesh screen—just 0.4 millimeters thick—temperature swings settled within plus or minus 2 degrees across a 200-gram batch. We ran 60 test roasts in my garage, and about 85% came out evenly developed, though I should say those were all washed Ethiopian beans, so we haven't tested dense high-moisture lots yet.
+
+Host: Are people able to buy one right now?
+
+Farah: Not yet! We're opening 50 beta reservations next month at Rs 18,500 each, probably shipping in August if the powder-coating vendor stays on schedule. Full retail units might cost around Rs 22,000 later, but that price isn't final.

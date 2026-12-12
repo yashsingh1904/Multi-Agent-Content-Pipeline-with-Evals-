@@ -1,0 +1,11 @@
+Understanding HTTP 429 Rate Limits and Token Buckets
+
+APIs use rate limits to protect backend capacity from sudden traffic bursts. Unlike a fixed-window counter that resets cleanly at the top of every minute—which can accidentally permit double traffic across a boundary at seconds 59 and 61—a token bucket smooths requests continuously.
+
+In a token bucket configured for 60 requests per minute with capacity 60, the bucket starts full at 60 tokens and refills at 1 token per second. Each API call consumes 1 token. A short burst of 15 calls succeeds immediately if 15 tokens sit in the bucket, leaving 45 tokens for subsequent requests. Once tokens hit zero, callers must wait until at least 1 token refills or receive HTTP 429 (Too Many Requests).
+
+Well-behaved clients handle HTTP 429 in two layers:
+1. Respect the `Retry-After` response header whenever present, waiting at least the specified number of seconds before retrying.
+2. When `Retry-After` is absent, apply exponential backoff with random jitter—for example, base wait 1 second doubled on each attempt plus 0 to 1 second of jitter—capped at 3 or 4 retries.
+
+Warning: retrying HTTP 401 or 403 authentication errors wastes quota and never fixes invalid keys. Also remember that client-side throttling prevents predictable bursts, whereas server-side 429s still occur when multiple independent clients share one account quota.

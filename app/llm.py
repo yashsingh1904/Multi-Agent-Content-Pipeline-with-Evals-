@@ -176,6 +176,17 @@ def _is_retryable_status(exc: BaseException) -> bool:
     )
 
 
+def _extract_json_validate_failed_output(exc: groq.BadRequestError) -> str | None:
+    """Return failed_generation if BadRequestError is Groq's json_validate_failed."""
+    if not isinstance(exc.body, dict):
+        return None
+    err = exc.body.get("error")
+    if not isinstance(err, dict) or err.get("code") != "json_validate_failed":
+        return None
+    failed = err.get("failed_generation")
+    return str(failed) if failed is not None else ""
+
+
 def _parse_retry_after(exc: BaseException | None) -> float | None:
     if not isinstance(exc, groq.APIStatusError) or exc.response is None:
         return None
@@ -328,15 +339,38 @@ def call_llm(
 
         with _create_client(settings) as client:
             for attempt in range(1 + settings.max_validation_retries):
-                raw_output, p_tokens, c_tokens, backoff_retries = _request_completion(
-                    client=client,
-                    prompt=current_prompt,
-                    model=resolved_model,
-                    temperature=temperature,
-                    response_format=response_format,
-                    settings=settings,
-                    rate_limiter=rate_limiter,
-                )
+                try:
+                    raw_output, p_tokens, c_tokens, backoff_retries = (
+                        _request_completion(
+                            client=client,
+                            prompt=current_prompt,
+                            model=resolved_model,
+                            temperature=temperature,
+                            response_format=response_format,
+                            settings=settings,
+                            rate_limiter=rate_limiter,
+                        )
+                    )
+                except groq.BadRequestError as exc:
+                    failed_gen = _extract_json_validate_failed_output(exc)
+                    if failed_gen is None:
+                        raise
+                    last_error = exc
+                    last_raw_output = failed_gen
+                    if attempt < settings.max_validation_retries:
+                        retries_used += 1
+                        current_prompt = _append_validation_feedback(
+                            base_prompt,
+                            failed_gen,
+                            exc,
+                        )
+                        continue
+                    raise LLMValidationError(
+                        f"Groq JSON validation failed for {schema.__name__} "
+                        f"after {settings.max_validation_retries} retries: {last_error}",
+                        raw_output=last_raw_output,
+                    ) from exc
+
                 prompt_tokens += p_tokens
                 completion_tokens += c_tokens
                 retries_used += backoff_retries

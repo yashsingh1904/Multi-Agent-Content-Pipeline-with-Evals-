@@ -1,0 +1,7 @@
+Okay, so, um, thanks for hopping on the call, everyone. Let's talk about the Q1 support backlog—it's kind of messy, to be honest. In January we got, I think, 1,850 tickets, and then in February it spiked to 2,420 after the billing UI update rolled out.
+
+Like, the biggest complaint wasn't even bugs, it was, uh, people couldn't find their GST invoice download button. That single confusion accounted for maybe 35% of the February spike—well, that's our rough tag count, we haven't audited every ticket manually yet. So Vikram put together a 2-minute help video and pinned a banner on the billing page, and within 10 days daily invoice tickets dropped from around 45 to about 9.
+
+On the staffing side, we still have 6 full-time agents handling chat and email, plus 2 weekend contractors. Average first-response time crept up to 4.5 hours during the spike, which is way above our 2-hour target. Right now we're down to roughly 2.4 hours, which is better, though still not where we want it.
+
+Oh, and before I forget—someone asked if we're launching phone support in April. No, definitely not April; we're only scoping a callback option for Enterprise accounts in Q3, and even that isn't approved yet. Let's check back next Tuesday with clean numbers.

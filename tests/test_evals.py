@@ -383,3 +383,150 @@ def test_human_export_blind_and_agreement(tmp_path: Path) -> None:
     assert metrics["overall_correlation"] == pytest.approx(0.944, abs=0.01)
     assert metrics["per_criterion"]["faithfulness"]["within_1_share"] == 1.0
     assert metrics["per_criterion"]["faithfulness"]["correlation"] == pytest.approx(1.0)
+
+
+def test_run_eval_no_critic_resume_and_failure_recording(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "evals" / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "doc_1.txt").write_text("Acme launched Widget 2.0 in May.", encoding="utf-8")
+    (data_dir / "doc_2.txt").write_text("Beta Corp shipped Gizmo 3.0 in June.", encoding="utf-8")
+    (tmp_path / "evals" / "rubric.md").write_text("Rubric", encoding="utf-8")
+
+    manifest = {
+        "cases": [
+            {
+                "file": "doc_1.txt",
+                "category": "news",
+                "split": "dev",
+                "synthetic": True,
+                "key_facts": ["Acme launched Widget 2.0 in May."],
+                "numbers": ["2.0"],
+                "caveats": [],
+                "traps": [],
+            },
+            {
+                "file": "doc_2.txt",
+                "category": "news",
+                "split": "test",
+                "synthetic": True,
+                "key_facts": ["Beta Corp shipped Gizmo 3.0 in June."],
+                "numbers": ["3.0"],
+                "caveats": [],
+                "traps": [],
+            },
+        ]
+    }
+    (data_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    b_draft = Draft(title="Base", body="Acme launched Widget 2.0 in May.")
+    facts = Facts(
+        summary="Acme launched Widget 2.0 in May.",
+        key_points=["Acme launched Widget 2.0 in May."],
+        entities=[Entity(name="Acme", role="company")],
+        tone="informative",
+        notable_quotes=[],
+    )
+    outline = Outline(
+        sections=[OutlineSection(heading="L", purpose="P", points_used=[0])]
+    )
+    nc_draft = Draft(title="NoCritic", body="Acme launched Widget 2.0 in May.")
+    j_score = JudgeScore(faithfulness=5, coverage=5, tone=5, clarity=5, reason="ok")
+
+    # 1) --no-critic run on limit=1 succeeds, doc_2 fails on invalid JSON in full run
+    nc_responses = [
+        b_draft.model_dump_json(),
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        nc_draft.model_dump_json(),
+        j_score.model_dump_json(),
+        j_score.model_dump_json(),
+    ]
+    set_transport(
+        httpx.MockTransport(
+            lambda _: httpx.Response(200, json=_chat_completion_payload(nc_responses.pop(0)))
+        )
+    )
+    run_eval_main(["--limit", "1", "--no-critic"])
+    nc_files = list((tmp_path / "evals" / "results").glob("run_nocritic_*.json"))
+    assert len(nc_files) == 1
+    nc_data = json.loads(nc_files[0].read_text(encoding="utf-8"))
+    assert nc_data["summary"]["mode"] == "no_critic"
+    assert nc_data["items"][0]["pipeline_no_critic"]["fact_recall"] == 1.0
+
+    # 2) Full run where doc_1 succeeds and doc_2 fails validation -> recorded in failed_cases
+    critic_report = CriticReport(score=9, issues=[])
+    pw_ab = PairwiseResult(winner="tie", reason="equal")
+    pw_ba = PairwiseResult(winner="tie", reason="equal")
+    partial_responses = [
+        b_draft.model_dump_json(),
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        nc_draft.model_dump_json(),
+        critic_report.model_dump_json(),
+        j_score.model_dump_json(),
+        j_score.model_dump_json(),
+        pw_ab.model_dump_json(),
+        pw_ba.model_dump_json(),
+        # doc_2 starts with invalid JSON on every attempt -> LLMValidationError
+        "not-json",
+        "not-json",
+    ]
+    set_transport(
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, json=_chat_completion_payload(partial_responses.pop(0))
+            )
+        )
+    )
+    run_eval_main([])
+    full_files = sorted(
+        p
+        for p in (tmp_path / "evals" / "results").glob("run_*.json")
+        if not p.name.startswith("run_nocritic_")
+    )
+    assert len(full_files) == 1
+    partial_data = json.loads(full_files[0].read_text(encoding="utf-8"))
+    assert partial_data["summary"]["run_health"]["completed"] == 1
+    assert partial_data["summary"]["run_health"]["failed"] == 1
+    assert partial_data["summary"]["run_health"]["failed_cases"][0]["source_file"] == "doc_2.txt"
+
+    # 3) Resume skips doc_1 and completes doc_2
+    b_draft2 = Draft(title="Base2", body="Beta Corp shipped Gizmo 3.0 in June.")
+    facts2 = Facts(
+        summary="Beta Corp shipped Gizmo 3.0 in June.",
+        key_points=["Beta Corp shipped Gizmo 3.0 in June."],
+        entities=[Entity(name="Beta Corp", role="company")],
+        tone="informative",
+        notable_quotes=[],
+    )
+    p_draft2 = Draft(title="Pipe", body="Beta Corp shipped Gizmo 3.0 in June.")
+    resume_responses = [
+        b_draft2.model_dump_json(),
+        facts2.model_dump_json(),
+        outline.model_dump_json(),
+        p_draft2.model_dump_json(),
+        critic_report.model_dump_json(),
+        j_score.model_dump_json(),
+        j_score.model_dump_json(),
+        pw_ab.model_dump_json(),
+        pw_ba.model_dump_json(),
+    ]
+    set_transport(
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, json=_chat_completion_payload(resume_responses.pop(0))
+            )
+        )
+    )
+    run_eval_main(["--resume", str(full_files[0])])
+    assert resume_responses == []  # doc_1 was skipped, only doc_2 ran
+    resumed_files = sorted(
+        p
+        for p in (tmp_path / "evals" / "results").glob("run_*.json")
+        if not p.name.startswith("run_nocritic_")
+    )
+    resumed_data = json.loads(resumed_files[-1].read_text(encoding="utf-8"))
+    assert resumed_data["summary"]["run_health"]["completed"] == 2
+    assert resumed_data["summary"]["run_health"]["failed"] == 0

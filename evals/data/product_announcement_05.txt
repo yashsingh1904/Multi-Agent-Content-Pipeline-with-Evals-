@@ -1,0 +1,8 @@
+We are rolling out StudySync 2.5, a classroom quiz and homework feedback portal for coaching institutes and undergraduate departments. StudySync 2.5 introduces handwritten answer-sheet scanning, topic mastery heatmaps, and faster CSV gradebook exports. In internal trials on 2,400 math worksheets, optical grading matched instructor scores 92% of the time on printed multiple-choice bubbles, while free-form handwritten derivations dropped to roughly 64% accuracy and still require manual review.
+
+What is new in StudySync 2.5:
+- Instant batch PDF upload of up to 80 answer sheets per scan job; multi-page essay booklets above 12 pages are not supported in automatic mode.
+- Student parent-digest SMS alerts in English and Marathi, with Tamil and Bengali translations currently in beta testing.
+- Browser lockdown quiz timer works on Chrome 120+ and Edge, but mobile browser enforcement is only experimental and cannot block split-screen apps reliably.
+
+Institutional licensing for up to 500 active students rises from Rs 12,000 to Rs 15,000 per semester beginning in the August term, while existing partner colleges keep the Rs 12,000 rate through December. Dedicated offline desktop grading is a conceptual feature under discussion and has not entered development.

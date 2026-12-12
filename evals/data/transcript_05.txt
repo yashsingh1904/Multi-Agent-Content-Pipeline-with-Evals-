@@ -1,0 +1,7 @@
+So, uh, yeah, here's the real story behind why our mobile app release slipped two weeks. Everyone thought it was the payment screen, right? Actually, no—payments passed QA on the first try! What broke was, um, offline photo caching on older Android phones with 2 GB of RAM.
+
+Like, whenever a field technician took more than 12 site photos without signal, the app tried to hold full-resolution bitmaps in memory and crashed right around photo 15 or 16. We tested on 5 devices in the office and missed it completely because all our office phones had 6 GB or 8 GB of RAM! A beta tester in Nashik caught it, thank goodness.
+
+Devendra rewrote the uploader to compress images down to 1,280 pixels wide and stream them straight to disk. After that patch, memory usage dropped by roughly 62%—from around 410 MB down to 155 MB—based on our internal profiler runs, though we still need more field telemetry once everyone updates.
+
+We pushed build 2.4 to 10% of users this morning. If crash-free sessions stay above 99.5% over the next 72 hours, we'll roll out to 100% on Friday. iOS wasn't affected, by the way, and the desktop web uploader won't get offline caching until next quarter.

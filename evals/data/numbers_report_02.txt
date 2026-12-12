@@ -1,0 +1,11 @@
+FY26 Mid-Year Cloud Infrastructure Cost Audit
+
+Between April and September, engineering cloud spend across 4 production clusters totaled $148,620, exceeding the $132,000 half-year budget by 12.6%. Compute instances accounted for $89,400 (60.2% of total spend), managed databases consumed $36,900 (24.8%), object storage and egress totaled $15,820 (10.6%), and observability logs made up the remaining $6,500 (4.4%).
+
+Cluster-by-cluster breakdown:
+- `prod-ap-south`: $71,200 across 48 nodes (68% average CPU utilization).
+- `prod-eu-west`: $46,800 across 30 nodes (54% average CPU utilization).
+- `staging-shared`: $21,420 across 16 nodes (19% average CPU utilization during off-hours).
+- `analytics-batch`: $9,200 across 8 spot-instance workers.
+
+Right-sizing idle staging nodes after 8 PM and deleting 14.5 TB of unreferenced snapshot backups older than 90 days could save an estimated $4,100 to $5,300 per month starting Q3. Note that spot-instance savings projections assume interruption rates stay below 5%, and reserved-instance commitments for 2027 have not yet been signed by finance. Log ingestion jumped 38% in August after debug tracing was accidentally left enabled for 11 days on the checkout microservice.

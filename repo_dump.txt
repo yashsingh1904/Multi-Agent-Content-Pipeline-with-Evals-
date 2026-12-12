@@ -1,0 +1,4715 @@
+﻿=== C:\Dev\AI-Backend\Content-Pipeline\.pytest_cache\README.md ===
+# pytest cache directory #
+
+This directory contains data from the pytest's cache plugin,
+which provides the `--lf` and `--ff` options, as well as the `cache` fixture.
+
+**Do not** commit this to version control.
+
+See [the docs](https://docs.pytest.org/en/stable/how-to/cache.html) for more information.
+=== C:\Dev\AI-Backend\Content-Pipeline\app\stages\critic.py ===
+from app.checks import unsupported_numbers
+from app.config import load_settings
+from app.llm import call_llm
+from app.schemas import CriticReport, Draft, Facts, Issue
+
+PROMPT_VERSION = "v1"
+
+CRITIC_PROMPT = (
+    "Evaluate the draft below against ONLY the provided facts.\n"
+    "Rules:\n"
+    "- Score the draft from 1 (very poor) to 10 (publication-ready).\n"
+    "- List every issue with type ('faithfulness', 'coverage', 'tone', or 'clarity'), "
+    "a clear description, and the exact quote from the draft.\n"
+    "- Weight faithfulness issues (any claim, number, entity, or detail not supported "
+    "by the facts) most heavily.\n\n"
+    "Facts:\n{facts_json}\n\n"
+    "Draft:\n{draft_json}"
+)
+
+
+def _merge_unsupported_numbers(
+    report: CriticReport,
+    missing_numbers: list[str],
+) -> CriticReport:
+    if not missing_numbers:
+        clamped = max(1, min(10, report.score))
+        if clamped == report.score:
+            return report
+        return report.model_copy(update={"score": clamped})
+
+    faithfulness_quotes = [
+        issue.quote for issue in report.issues if issue.type == "faithfulness"
+    ]
+    added_issues = [
+        Issue(
+            type="faithfulness",
+            description=f"Number or percentage '{num}' does not appear in the facts.",
+            quote=num,
+        )
+        for num in missing_numbers
+        if not any(num in quote for quote in faithfulness_quotes)
+    ]
+    if not added_issues:
+        return report.model_copy(update={"score": max(1, min(10, report.score))})
+
+    lowered_score = max(1, min(10, report.score) - 3 * len(added_issues))
+    return CriticReport(
+        score=lowered_score,
+        issues=[*report.issues, *added_issues],
+    )
+
+
+def critique(facts: Facts, draft: Draft) -> CriticReport:
+    """Critique a Draft against Facts and merge deterministic number checks."""
+    settings = load_settings()
+    prompt = CRITIC_PROMPT.format(
+        facts_json=facts.model_dump_json(indent=2),
+        draft_json=draft.model_dump_json(indent=2),
+    )
+    report = call_llm(
+        prompt=prompt,
+        schema=CriticReport,
+        model=settings.critic_model,
+        temperature=0.0,
+    )
+    missing_numbers = unsupported_numbers(facts, draft)
+    return _merge_unsupported_numbers(report, missing_numbers)
+=== C:\Dev\AI-Backend\Content-Pipeline\app\stages\drafter.py ===
+from app.config import load_settings
+from app.llm import call_llm
+from app.schemas import Draft, Facts, Outline
+
+PROMPT_VERSION = "v1"
+
+DRAFT_PROMPT = (
+    "Write a cohesive draft following the outline and grounded strictly in the facts below.\n"
+    "Rules:\n"
+    "- Do NOT state anything that is not supported by the provided facts.\n"
+    "- Match the tone indicated in the facts.\n"
+    "- Cover every section in the outline in order.\n\n"
+    "Facts:\n{facts_json}\n\n"
+    "Outline:\n{outline_json}"
+)
+
+
+def write_draft(facts: Facts, outline: Outline) -> Draft:
+    """Generate a Draft grounded strictly in the provided Facts and Outline."""
+    settings = load_settings()
+    prompt = DRAFT_PROMPT.format(
+        facts_json=facts.model_dump_json(indent=2),
+        outline_json=outline.model_dump_json(indent=2),
+    )
+    return call_llm(
+        prompt=prompt,
+        schema=Draft,
+        model=settings.pipeline_model,
+        temperature=0.6,
+    )
+=== C:\Dev\AI-Backend\Content-Pipeline\app\stages\extractor.py ===
+from app.checks import validate_source_length
+from app.config import load_settings
+from app.llm import call_llm
+from app.schemas import Facts
+
+PROMPT_VERSION = "v1"
+
+EXTRACT_PROMPT = (
+    "Extract structured facts from the source text below.\n"
+    "Rules:\n"
+    "- Report ONLY what is explicitly stated in the source text.\n"
+    "- Do NOT use any outside knowledge, assumptions, or extrapolations.\n"
+    "- Include notable quotes verbatim from the source when present.\n\n"
+    "Source:\n{source}"
+)
+
+
+def extract(source: str) -> Facts:
+    """Extract structured Facts strictly from the provided source text."""
+    settings = load_settings()
+    validate_source_length(source, settings.max_source_chars)
+    prompt = EXTRACT_PROMPT.format(source=source)
+    return call_llm(
+        prompt=prompt,
+        schema=Facts,
+        model=settings.pipeline_model,
+        temperature=0.2,
+    )
+=== C:\Dev\AI-Backend\Content-Pipeline\app\stages\outliner.py ===
+from app.config import load_settings
+from app.llm import call_llm
+from app.schemas import Facts, Outline
+
+PROMPT_VERSION = "v1"
+
+OUTLINE_PROMPT = (
+    "Create a structured outline based solely on the extracted facts below.\n"
+    "Rules:\n"
+    "- Use ONLY the provided facts; do not invent new information.\n"
+    "- For each section, set points_used to valid 0-based indices into facts.key_points.\n\n"
+    "Facts:\n{facts_json}"
+)
+
+
+def _validate_outline_indices(outline: Outline, key_points_count: int) -> None:
+    for section_idx, section in enumerate(outline.sections):
+        for point_idx in section.points_used:
+            if point_idx < 0 or point_idx >= key_points_count:
+                valid_range = (
+                    f"0..{key_points_count - 1}" if key_points_count > 0 else "empty"
+                )
+                raise ValueError(
+                    f"Outline section {section_idx} ({section.heading!r}) has "
+                    f"out-of-range point index {point_idx} "
+                    f"(valid indices for facts.key_points: {valid_range})."
+                )
+
+
+def make_outline(facts: Facts) -> Outline:
+    """Build a structured Outline from Facts and validate key_points indices."""
+    settings = load_settings()
+    prompt = OUTLINE_PROMPT.format(facts_json=facts.model_dump_json(indent=2))
+    outline = call_llm(
+        prompt=prompt,
+        schema=Outline,
+        model=settings.pipeline_model,
+        temperature=0.2,
+    )
+    _validate_outline_indices(outline, len(facts.key_points))
+    return outline
+=== C:\Dev\AI-Backend\Content-Pipeline\app\stages\reviser.py ===
+import json
+
+from app.config import load_settings
+from app.llm import call_llm
+from app.schemas import Draft, Facts, Issue
+
+PROMPT_VERSION = "v1"
+
+REVISE_PROMPT = (
+    "Revise the draft to fix ONLY the listed issues while keeping everything else unchanged.\n"
+    "Rules:\n"
+    "- Fix only the listed issues.\n"
+    "- Keep all unaffected sentences, structure, and wording unchanged.\n"
+    "- Do NOT add any new claims or details that are not supported by the facts.\n\n"
+    "Facts:\n{facts_json}\n\n"
+    "Current Draft:\n{draft_json}\n\n"
+    "Issues to Fix:\n{issues_json}"
+)
+
+
+def revise(facts: Facts, draft: Draft, issues: list[Issue]) -> Draft:
+    """Revise a Draft to fix only the specified Issues using only Facts."""
+    settings = load_settings()
+    issues_json = json.dumps(
+        [issue.model_dump() for issue in issues],
+        indent=2,
+    )
+    prompt = REVISE_PROMPT.format(
+        facts_json=facts.model_dump_json(indent=2),
+        draft_json=draft.model_dump_json(indent=2),
+        issues_json=issues_json,
+    )
+    return call_llm(
+        prompt=prompt,
+        schema=Draft,
+        model=settings.pipeline_model,
+        temperature=0.2,
+    )
+=== C:\Dev\AI-Backend\Content-Pipeline\app\stages\__init__.py ===
+
+=== C:\Dev\AI-Backend\Content-Pipeline\app\api.py ===
+import json
+import logging
+import threading
+import time
+import uuid
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, field_validator
+
+from app.config import load_settings
+from app.llm import LLMAuthError, LLMValidationError
+from app.orchestrator import final_draft, run_pipeline
+from app.schemas import CriticReport, Draft, StageLog
+
+logger = logging.getLogger(__name__)
+
+app = FastAPI()
+
+_semaphore_lock = threading.Lock()
+_semaphore: threading.Semaphore | None = None
+_semaphore_limit: int | None = None
+
+
+class GenerateRequest(BaseModel):
+    text: str
+    debug: bool = False
+
+    @field_validator("text")
+    @classmethod
+    def _non_empty_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text must not be empty.")
+        return value
+
+
+class GenerateResponse(BaseModel):
+    run_id: str
+    final_draft: Draft
+    stop_reason: str | None
+    rounds: int
+    total_latency_ms: float
+    total_tokens: int
+    stage_logs: list[StageLog] | None = None
+    drafts: list[Draft] | None = None
+    reports: list[CriticReport] | None = None
+
+
+def _get_semaphore(max_concurrent_runs: int) -> threading.Semaphore:
+    global _semaphore, _semaphore_limit
+    with _semaphore_lock:
+        if _semaphore is None or _semaphore_limit != max_concurrent_runs:
+            _semaphore = threading.Semaphore(max_concurrent_runs)
+            _semaphore_limit = max_concurrent_runs
+        return _semaphore
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    """Health check endpoint."""
+    return {"status": "ok"}
+
+
+@app.post(
+    "/generate",
+    response_model=GenerateResponse,
+    response_model_exclude_none=True,
+)
+def generate(body: GenerateRequest) -> GenerateResponse | JSONResponse:
+    """Run the content pipeline on input text."""
+    run_id = str(uuid.uuid4())
+    try:
+        settings = load_settings()
+    except Exception:
+        logger.error(json.dumps({"run_id": run_id, "stage": "config", "error": "configuration_error"}))
+        return JSONResponse(status_code=500, content={"run_id": run_id})
+
+    if len(body.text) > settings.max_source_chars:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": (
+                    f"text length ({len(body.text)} chars) exceeds "
+                    f"MAX_SOURCE_CHARS ({settings.max_source_chars})."
+                )
+            },
+        )
+
+    semaphore = _get_semaphore(settings.max_concurrent_runs)
+    if not semaphore.acquire(blocking=False):
+        logger.warning(json.dumps({"run_id": run_id, "stage": "concurrency", "error": "limit_exceeded"}))
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many concurrent runs.", "run_id": run_id},
+        )
+
+    start_time = time.perf_counter()
+    try:
+        state = run_pipeline(body.text, run_id=run_id)
+    except LLMValidationError:
+        logger.error(json.dumps({"run_id": run_id, "stage": "pipeline", "error": "llm_validation_error"}))
+        return JSONResponse(
+            status_code=502,
+            content={"detail": "LLM validation failed.", "run_id": run_id},
+        )
+    except LLMAuthError:
+        logger.error(json.dumps({"run_id": run_id, "stage": "pipeline", "error": "llm_auth_error"}))
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "LLM service error."},
+        )
+    except Exception:
+        logger.error(json.dumps({"run_id": run_id, "stage": "pipeline", "error": "unexpected_error"}))
+        return JSONResponse(
+            status_code=500,
+            content={"run_id": run_id},
+        )
+    finally:
+        semaphore.release()
+
+    total_latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    total_tokens = sum(log.tokens for log in state.stage_logs)
+
+    return GenerateResponse(
+        run_id=run_id,
+        final_draft=final_draft(state),
+        stop_reason=state.stop_reason,
+        rounds=state.round,
+        total_latency_ms=total_latency_ms,
+        total_tokens=total_tokens,
+        stage_logs=state.stage_logs if body.debug else None,
+        drafts=state.drafts if body.debug else None,
+        reports=state.reports if body.debug else None,
+    )
+=== C:\Dev\AI-Backend\Content-Pipeline\app\baseline.py ===
+import argparse
+from pathlib import Path
+
+from app.checks import validate_source_length
+from app.config import load_settings
+from app.llm import call_llm
+from app.schemas import Draft
+
+PROMPT_VERSION = "v1"
+
+BASELINE_PROMPT = (
+    "Write a faithful, well-structured piece from the source text below.\n"
+    "Rules:\n"
+    "- Use ONLY facts stated in the source; do not add outside knowledge or claims.\n"
+    "- Preserve all caveats and uncertainty from the source.\n"
+    "- Do NOT invent numbers, statistics, or percentages.\n\n"
+    "Source:\n{source}"
+)
+
+
+def baseline(source: str) -> Draft:
+    """Generate a Draft from source in a single LLM call."""
+    settings = load_settings()
+    validate_source_length(source, settings.max_source_chars)
+    prompt = BASELINE_PROMPT.format(source=source)
+    return call_llm(
+        prompt=prompt,
+        schema=Draft,
+        model=settings.pipeline_model,
+        temperature=0.6,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run the single-call baseline on a text file and print the Draft JSON."""
+    parser = argparse.ArgumentParser(
+        description="Run the single-call baseline on a text file."
+    )
+    parser.add_argument("file", help="Path to the input text file.")
+    args = parser.parse_args(argv)
+
+    source = Path(args.file).read_text(encoding="utf-8")
+    draft = baseline(source)
+    print(draft.model_dump_json(indent=2))
+
+
+if __name__ == "__main__":
+    main()
+=== C:\Dev\AI-Backend\Content-Pipeline\app\checks.py ===
+import re
+
+from app.schemas import Draft, Facts
+
+_NUMBER_PATTERN = re.compile(r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?%?")
+
+
+def _normalize_token(token: str) -> str:
+    return token.replace(",", "")
+
+
+def _extract_tokens(text: str) -> list[str]:
+    return _NUMBER_PATTERN.findall(text)
+
+
+def _facts_text(facts: Facts) -> str:
+    parts: list[str] = [
+        facts.summary,
+        facts.tone,
+        *facts.key_points,
+        *facts.notable_quotes,
+    ]
+    for entity in facts.entities:
+        parts.append(entity.name)
+        parts.append(entity.role)
+    return "\n".join(parts)
+
+
+def validate_source_length(source: str, max_source_chars: int) -> None:
+    """Raise ValueError if source exceeds max_source_chars."""
+    if len(source) > max_source_chars:
+        raise ValueError(
+            f"Source length ({len(source)} chars) exceeds "
+            f"MAX_SOURCE_CHARS ({max_source_chars})."
+        )
+
+
+def _find_unsupported_tokens(reference_text: str, draft: Draft) -> list[str]:
+    reference_tokens = {
+        _normalize_token(tok) for tok in _extract_tokens(reference_text)
+    }
+    draft_tokens = _extract_tokens(f"{draft.title}\n{draft.body}")
+
+    seen: set[str] = set()
+    missing: list[str] = []
+    for token in draft_tokens:
+        normalized = _normalize_token(token)
+        if normalized not in reference_tokens and token not in seen:
+            seen.add(token)
+            missing.append(token)
+    return missing
+
+
+def unsupported_numbers(facts: Facts, draft: Draft) -> list[str]:
+    """Return numbers or percentages in the draft absent from the facts."""
+    return _find_unsupported_tokens(_facts_text(facts), draft)
+
+
+def unsupported_numbers_vs_source(source: str, draft: Draft) -> list[str]:
+    """Return numbers or percentages in the draft absent from the source."""
+    return _find_unsupported_tokens(source, draft)
+=== C:\Dev\AI-Backend\Content-Pipeline\app\config.py ===
+from pathlib import Path
+from typing import Literal
+
+from dotenv import dotenv_values
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class Settings(BaseModel):
+    """Application settings loaded from `.env`."""
+
+    model_config = ConfigDict(
+        frozen=True,
+        populate_by_name=True,
+        str_strip_whitespace=True,
+    )
+
+    groq_api_key: str = Field(alias="GROQ_API_KEY", min_length=1)
+    pipeline_model: str = Field(alias="PIPELINE_MODEL", min_length=1)
+    judge_model: str = Field(alias="JUDGE_MODEL", min_length=1)
+    judge_model_2: str | None = Field(default=None, alias="JUDGE_MODEL_2")
+    critic_model: str = Field(default="", alias="CRITIC_MODEL")
+
+    max_validation_retries: int = Field(default=2, alias="MAX_VALIDATION_RETRIES", ge=0)
+    max_backoff_retries: int = Field(default=4, alias="MAX_BACKOFF_RETRIES", ge=0)
+    requests_per_minute: int = Field(default=20, alias="REQUESTS_PER_MINUTE", gt=0)
+    cache_enabled: bool = Field(default=True, alias="CACHE_ENABLED")
+    structured_mode: Literal["json_schema", "json_object"] = Field(
+        default="json_schema",
+        alias="STRUCTURED_MODE",
+    )
+    max_source_chars: int = Field(default=20_000, alias="MAX_SOURCE_CHARS", gt=0)
+    pass_score: int = Field(default=8, alias="PASS_SCORE", ge=1, le=10)
+    max_rounds: int = Field(default=3, alias="MAX_ROUNDS", ge=1)
+    max_concurrent_runs: int = Field(default=2, alias="MAX_CONCURRENT_RUNS", gt=0)
+    log_content: bool = Field(default=False, alias="LOG_CONTENT")
+
+    @field_validator("judge_model_2", mode="before")
+    @classmethod
+    def _empty_judge2_to_none(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        return str(value).strip()
+
+    @model_validator(mode="after")
+    def _default_critic_model(self) -> "Settings":
+        if not self.critic_model:
+            object.__setattr__(self, "critic_model", self.pipeline_model)
+        return self
+
+
+_OPTIONAL_KEYS = (
+    "JUDGE_MODEL_2",
+    "CRITIC_MODEL",
+    "MAX_VALIDATION_RETRIES",
+    "MAX_BACKOFF_RETRIES",
+    "REQUESTS_PER_MINUTE",
+    "CACHE_ENABLED",
+    "STRUCTURED_MODE",
+    "MAX_SOURCE_CHARS",
+    "PASS_SCORE",
+    "MAX_ROUNDS",
+    "MAX_CONCURRENT_RUNS",
+    "LOG_CONTENT",
+)
+
+
+def load_settings(env_path: Path | str = Path(".env")) -> Settings:
+    """Load configuration keys from a `.env` file."""
+    values = dotenv_values(env_path)
+    data: dict[str, str | None] = {
+        "GROQ_API_KEY": values.get("GROQ_API_KEY"),
+        "PIPELINE_MODEL": values.get("PIPELINE_MODEL"),
+        "JUDGE_MODEL": values.get("JUDGE_MODEL"),
+    }
+    for key in _OPTIONAL_KEYS:
+        value = values.get(key)
+        if value is not None:
+            data[key] = value
+    return Settings.model_validate(data)
+=== C:\Dev\AI-Backend\Content-Pipeline\app\demo.py ===
+import argparse
+from pathlib import Path
+
+from app.stages.drafter import write_draft
+from app.stages.extractor import extract
+from app.stages.outliner import make_outline
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run extract, make_outline, and write_draft on an input text file."""
+    parser = argparse.ArgumentParser(
+        description="Run the 3-stage content pipeline on a text file."
+    )
+    parser.add_argument("file", help="Path to the input text file.")
+    args = parser.parse_args(argv)
+
+    source = Path(args.file).read_text(encoding="utf-8")
+
+    facts = extract(source)
+    print(facts.model_dump_json(indent=2))
+
+    outline = make_outline(facts)
+    print(outline.model_dump_json(indent=2))
+
+    draft = write_draft(facts, outline)
+    print(draft.model_dump_json(indent=2))
+
+
+if __name__ == "__main__":
+    main()
+=== C:\Dev\AI-Backend\Content-Pipeline\app\llm.py ===
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import hashlib
+import json
+import logging
+from pathlib import Path
+import threading
+import time
+from typing import Any, Literal, TypeVar
+
+import groq
+from groq import Groq
+import httpx
+from pydantic import BaseModel, ValidationError
+from tenacity import (
+    RetryCallState,
+    Retrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
+
+from app.config import Settings, load_settings
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T", bound=BaseModel)
+
+_CACHE_DIR = Path(".cache")
+_transport: httpx.BaseTransport | None = None
+_bucket_lock = threading.Lock()
+_bucket: TokenBucket | None = None
+_bucket_rpm: int | None = None
+_call_context = threading.local()
+
+
+class LLMValidationError(Exception):
+    """Raised when LLM output fails JSON or Pydantic validation after retries."""
+
+    def __init__(self, message: str, raw_output: str) -> None:
+        super().__init__(f"{message}\nLast raw output: {raw_output}")
+        self.raw_output = raw_output
+
+
+class LLMAuthError(Exception):
+    """Raised on HTTP 401 or 403 authentication/authorization failures."""
+
+
+class TokenBucket:
+    """Thread-safe token bucket rate limiter measured in requests per minute."""
+
+    def __init__(self, requests_per_minute: int) -> None:
+        if requests_per_minute <= 0:
+            raise ValueError("requests_per_minute must be positive")
+        self._capacity = float(requests_per_minute)
+        self._tokens = float(requests_per_minute)
+        self._refill_rate = requests_per_minute / 60.0
+        self._last_refill = time.monotonic()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        """Consume one token, sleeping outside the lock if the bucket is empty."""
+        wait_seconds = 0.0
+        with self._lock:
+            now = time.monotonic()
+            elapsed = max(0.0, now - self._last_refill)
+            self._tokens = min(self._capacity, self._tokens + elapsed * self._refill_rate)
+            self._last_refill = now
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+            else:
+                deficit = 1.0 - self._tokens
+                self._tokens -= 1.0
+                wait_seconds = deficit / self._refill_rate
+        if wait_seconds > 0.0:
+            time.sleep(wait_seconds)
+
+
+def set_transport(transport: httpx.BaseTransport | None) -> None:
+    """Inject an HTTP transport (or None to restore default) for testing."""
+    global _transport
+    _transport = transport
+
+
+def set_run_id(run_id: str | None) -> None:
+    """Set the current thread's active run_id for structured LLM log lines."""
+    _call_context.run_id = run_id
+
+
+def get_last_call_meta() -> dict[str, Any] | None:
+    """Return metadata from the most recent call_llm invocation on this thread."""
+    meta = getattr(_call_context, "last_meta", None)
+    return dict(meta) if meta is not None else None
+
+
+def _get_rate_limiter(requests_per_minute: int) -> TokenBucket:
+    global _bucket, _bucket_rpm
+    with _bucket_lock:
+        if _bucket is None or _bucket_rpm != requests_per_minute:
+            _bucket = TokenBucket(requests_per_minute)
+            _bucket_rpm = requests_per_minute
+        return _bucket
+
+
+def _cache_key(prompt: str, model: str, temperature: float, schema_name: str) -> str:
+    payload = f"{prompt}\0{model}\0{temperature}\0{schema_name}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _cache_path(key: str, cache_dir: Path = _CACHE_DIR) -> Path:
+    return cache_dir / f"{key}.json"
+
+
+def _read_cache(path: Path, schema: type[T]) -> T | None:
+    if not path.exists():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8")
+        return schema.model_validate_json(raw)
+    except (OSError, ValidationError):
+        return None
+
+
+def _write_cache(path: Path, value: BaseModel) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value.model_dump_json(indent=2), encoding="utf-8")
+
+
+def _build_response_format(
+    schema: type[BaseModel],
+    mode: Literal["json_schema", "json_object"],
+) -> dict[str, Any]:
+    if mode == "json_schema":
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema.__name__[:64],
+                "schema": schema.model_json_schema(),
+            },
+        }
+    return {"type": "json_object"}
+
+
+def _prepare_prompt(
+    prompt: str,
+    schema: type[BaseModel],
+    mode: Literal["json_schema", "json_object"],
+) -> str:
+    if mode == "json_object":
+        schema_json = json.dumps(schema.model_json_schema(), sort_keys=True)
+        return (
+            f"{prompt}\n\n"
+            f"Respond ONLY with valid JSON matching this JSON schema:\n{schema_json}"
+        )
+    return prompt
+
+
+def _append_validation_feedback(
+    base_prompt: str,
+    bad_output: str,
+    error: Exception,
+) -> str:
+    return (
+        f"{base_prompt}\n\n"
+        f"Previous invalid output:\n{bad_output}\n\n"
+        f"Validation error:\n{error}\n\n"
+        "Please fix the error and return valid JSON."
+    )
+
+
+def _is_retryable_status(exc: BaseException) -> bool:
+    return isinstance(exc, groq.APIStatusError) and (
+        exc.status_code == 429 or 500 <= exc.status_code < 600
+    )
+
+
+def _parse_retry_after(exc: BaseException | None) -> float | None:
+    if not isinstance(exc, groq.APIStatusError) or exc.response is None:
+        return None
+    header = exc.response.headers.get("retry-after")
+    if not header:
+        return None
+    try:
+        return max(0.0, float(header))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(header)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError):
+        return None
+
+
+def _wait_with_retry_after(retry_state: RetryCallState) -> float:
+    exc = retry_state.outcome.exception() if retry_state.outcome else None
+    retry_after = _parse_retry_after(exc)
+    if retry_after is not None:
+        return retry_after
+    return wait_exponential_jitter(initial=1, max=60, jitter=1)(retry_state)
+
+
+def _create_client(settings: Settings) -> Groq:
+    if _transport is not None:
+        http_client = httpx.Client(transport=_transport)
+        return Groq(
+            api_key=settings.groq_api_key,
+            max_retries=0,
+            http_client=http_client,
+        )
+    return Groq(api_key=settings.groq_api_key, max_retries=0)
+
+
+def _request_completion(
+    client: Groq,
+    prompt: str,
+    model: str,
+    temperature: float,
+    response_format: dict[str, Any],
+    settings: Settings,
+    rate_limiter: TokenBucket,
+) -> tuple[str, int, int, int]:
+    backoff_retries = 0
+
+    def _on_before_sleep(_: RetryCallState) -> None:
+        nonlocal backoff_retries
+        backoff_retries += 1
+
+    def _single_call() -> Any:
+        rate_limiter.acquire()
+        return client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=temperature,
+            response_format=response_format,  # type: ignore[arg-type]
+        )
+
+    try:
+        retrying = Retrying(
+            retry=retry_if_exception(_is_retryable_status),
+            stop=stop_after_attempt(1 + settings.max_backoff_retries),
+            wait=_wait_with_retry_after,
+            sleep=lambda seconds: time.sleep(seconds),
+            before_sleep=_on_before_sleep,
+            reraise=True,
+        )
+        completion = retrying(_single_call)
+    except groq.APIStatusError as exc:
+        if exc.status_code in (401, 403):
+            raise LLMAuthError(
+                f"LLM request failed with HTTP {exc.status_code}"
+            ) from exc
+        raise
+
+    raw_output = completion.choices[0].message.content or ""
+    usage = completion.usage
+    prompt_tokens = int(usage.prompt_tokens) if usage and usage.prompt_tokens else 0
+    completion_tokens = (
+        int(usage.completion_tokens) if usage and usage.completion_tokens else 0
+    )
+    return raw_output, prompt_tokens, completion_tokens, backoff_retries
+
+
+def _parse_and_validate(raw_output: str, schema: type[T]) -> T:
+    parsed = json.loads(raw_output)
+    return schema.model_validate(parsed)
+
+
+def _log_call(
+    model: str,
+    start_time: float,
+    prompt_tokens: int,
+    completion_tokens: int,
+    retries_used: int,
+    cache_hit: bool,
+) -> None:
+    latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    payload: dict[str, Any] = {
+        "model": model,
+        "latency_ms": latency_ms,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "retries_used": retries_used,
+        "cache_hit": cache_hit,
+    }
+    run_id = getattr(_call_context, "run_id", None)
+    if run_id is not None:
+        payload["run_id"] = run_id
+    _call_context.last_meta = dict(payload)
+    logger.info(json.dumps(payload))
+
+
+def call_llm(
+    prompt: str,
+    schema: type[T],
+    model: str | None = None,
+    temperature: float = 0.2,
+) -> T:
+    """Call Groq chat completions and validate the structured response."""
+    start_time = time.perf_counter()
+    settings = load_settings()
+    resolved_model = model or settings.pipeline_model
+    prompt_tokens = 0
+    completion_tokens = 0
+    retries_used = 0
+    cache_hit = False
+
+    try:
+        cache_file: Path | None = None
+        if settings.cache_enabled:
+            key = _cache_key(prompt, resolved_model, temperature, schema.__name__)
+            cache_file = _cache_path(key)
+            cached = _read_cache(cache_file, schema)
+            if cached is not None:
+                cache_hit = True
+                return cached
+
+        base_prompt = _prepare_prompt(prompt, schema, settings.structured_mode)
+        response_format = _build_response_format(schema, settings.structured_mode)
+        rate_limiter = _get_rate_limiter(settings.requests_per_minute)
+        current_prompt = base_prompt
+        last_raw_output = ""
+        last_error: Exception | None = None
+
+        with _create_client(settings) as client:
+            for attempt in range(1 + settings.max_validation_retries):
+                raw_output, p_tokens, c_tokens, backoff_retries = _request_completion(
+                    client=client,
+                    prompt=current_prompt,
+                    model=resolved_model,
+                    temperature=temperature,
+                    response_format=response_format,
+                    settings=settings,
+                    rate_limiter=rate_limiter,
+                )
+                prompt_tokens += p_tokens
+                completion_tokens += c_tokens
+                retries_used += backoff_retries
+                last_raw_output = raw_output
+
+                try:
+                    result = _parse_and_validate(raw_output, schema)
+                except (json.JSONDecodeError, ValidationError) as exc:
+                    last_error = exc
+                    if attempt < settings.max_validation_retries:
+                        retries_used += 1
+                        current_prompt = _append_validation_feedback(
+                            base_prompt,
+                            raw_output,
+                            exc,
+                        )
+                        continue
+                    raise LLMValidationError(
+                        f"Failed to validate response against {schema.__name__} "
+                        f"after {settings.max_validation_retries} retries: {last_error}",
+                        raw_output=last_raw_output,
+                    ) from exc
+
+                if cache_file is not None:
+                    _write_cache(cache_file, result)
+                return result
+
+        raise LLMValidationError(
+            f"Failed to validate response against {schema.__name__}: {last_error}",
+            raw_output=last_raw_output,
+        )
+    finally:
+        _log_call(
+            model=resolved_model,
+            start_time=start_time,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            retries_used=retries_used,
+            cache_hit=cache_hit,
+        )
+=== C:\Dev\AI-Backend\Content-Pipeline\app\orchestrator.py ===
+import json
+import logging
+import time
+from typing import Any, Callable, TypeVar
+import uuid
+
+from pydantic import BaseModel
+
+from app.config import load_settings
+from app.llm import get_last_call_meta, set_run_id
+from app.schemas import CriticReport, Draft, PipelineState, StageLog
+from app.stages.critic import critique
+from app.stages.drafter import write_draft
+from app.stages.extractor import extract
+from app.stages.outliner import make_outline
+from app.stages.reviser import revise
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T", bound=BaseModel)
+
+
+def _best_draft_index(reports: list[CriticReport]) -> int:
+    if not reports:
+        raise ValueError("Cannot select best draft from empty reports.")
+    best_idx = 0
+    best_score = reports[0].score
+    for idx, report in enumerate(reports[1:], start=1):
+        if report.score > best_score:
+            best_score = report.score
+            best_idx = idx
+    return best_idx
+
+
+def final_draft(state: PipelineState) -> Draft:
+    """Return the highest-scoring draft from a completed PipelineState."""
+    if state.best_index is None or not (0 <= state.best_index < len(state.drafts)):
+        raise ValueError("PipelineState does not contain a valid best draft.")
+    return state.drafts[state.best_index]
+
+
+def _run_stage(
+    stage_name: str,
+    fn: Callable[[], T],
+    run_id: str,
+    log_content: bool,
+    round_num: int | None = None,
+) -> tuple[T, StageLog]:
+    start = time.perf_counter()
+    result = fn()
+    meta = get_last_call_meta()
+
+    if meta is not None:
+        latency_ms = float(meta.get("latency_ms", 0.0))
+        retries_used = int(meta.get("retries_used", 0))
+        tokens = int(meta.get("prompt_tokens", 0)) + int(
+            meta.get("completion_tokens", 0)
+        )
+        cache_hit = bool(meta.get("cache_hit", False))
+    else:
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        retries_used = 0
+        tokens = 0
+        cache_hit = False
+
+    score = result.score if isinstance(result, CriticReport) else None
+    stage_log = StageLog(
+        name=stage_name,
+        latency_ms=latency_ms,
+        retries_used=retries_used,
+        tokens=tokens,
+        cache_hit=cache_hit,
+        round=round_num,
+        score=score,
+    )
+
+    log_payload: dict[str, Any] = {
+        "run_id": run_id,
+        "stage": stage_name,
+        "latency_ms": stage_log.latency_ms,
+        "retries_used": stage_log.retries_used,
+        "tokens": stage_log.tokens,
+        "cache_hit": stage_log.cache_hit,
+        "score": stage_log.score,
+        "round": stage_log.round,
+    }
+    if log_content:
+        log_payload["content"] = result.model_dump()
+    logger.info(json.dumps(log_payload))
+    return result, stage_log
+
+
+def run_pipeline(source: str, run_id: str | None = None) -> PipelineState:
+    """Run extract -> outline -> draft, then critique/revise until pass or MAX_ROUNDS."""
+    settings = load_settings()
+    resolved_run_id = run_id or str(uuid.uuid4())
+    run_start = time.perf_counter()
+    stage_logs: list[StageLog] = []
+
+    set_run_id(resolved_run_id)
+    try:
+        facts, extract_log = _run_stage(
+            "extract",
+            lambda: extract(source),
+            run_id=resolved_run_id,
+            log_content=settings.log_content,
+        )
+        stage_logs.append(extract_log)
+
+        outline, outline_log = _run_stage(
+            "outline",
+            lambda: make_outline(facts),
+            run_id=resolved_run_id,
+            log_content=settings.log_content,
+        )
+        stage_logs.append(outline_log)
+
+        current_draft, draft_log = _run_stage(
+            "draft",
+            lambda: write_draft(facts, outline),
+            run_id=resolved_run_id,
+            log_content=settings.log_content,
+        )
+        stage_logs.append(draft_log)
+
+        drafts: list[Draft] = []
+        reports: list[CriticReport] = []
+        stop_reason: str | None = None
+        rounds_completed = 0
+
+        for round_num in range(1, settings.max_rounds + 1):
+            drafts.append(current_draft)
+            report, critique_log = _run_stage(
+                "critique",
+                lambda: critique(facts, current_draft),
+                run_id=resolved_run_id,
+                log_content=settings.log_content,
+                round_num=round_num,
+            )
+            stage_logs.append(critique_log)
+            reports.append(report)
+            rounds_completed = round_num
+
+            if report.score >= settings.pass_score:
+                stop_reason = "passed"
+                break
+
+            if round_num < settings.max_rounds:
+                current_draft, revise_log = _run_stage(
+                    "revise",
+                    lambda: revise(facts, current_draft, report.issues),
+                    run_id=resolved_run_id,
+                    log_content=settings.log_content,
+                    round_num=round_num,
+                )
+                stage_logs.append(revise_log)
+            else:
+                stop_reason = "max_rounds"
+
+        best_idx = _best_draft_index(reports)
+        total_latency_ms = round((time.perf_counter() - run_start) * 1000, 2)
+        summary_payload: dict[str, Any] = {
+            "run_id": resolved_run_id,
+            "stage": "summary",
+            "latency_ms": total_latency_ms,
+            "retries_used": sum(s.retries_used for s in stage_logs),
+            "tokens": sum(s.tokens for s in stage_logs),
+            "score": reports[best_idx].score,
+            "round": rounds_completed,
+            "stop_reason": stop_reason,
+        }
+        if settings.log_content:
+            summary_payload["source"] = source
+            summary_payload["final_draft"] = drafts[best_idx].model_dump()
+        logger.info(json.dumps(summary_payload))
+
+        return PipelineState(
+            source=source,
+            facts=facts,
+            outline=outline,
+            drafts=drafts,
+            reports=reports,
+            stage_logs=stage_logs,
+            round=rounds_completed,
+            stop_reason=stop_reason,
+            best_index=best_idx,
+        )
+    finally:
+        set_run_id(None)
+=== C:\Dev\AI-Backend\Content-Pipeline\app\run_pipeline.py ===
+import argparse
+import json
+import logging
+from pathlib import Path
+
+from app.orchestrator import final_draft, run_pipeline
+
+
+class _CaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[dict[str, object]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            payload = json.loads(record.getMessage())
+            if isinstance(payload, dict):
+                self.records.append(payload)
+        except json.JSONDecodeError:
+            pass
+
+
+def _round_latencies(records: list[dict[str, object]], num_rounds: int) -> list[float]:
+    latencies: list[float] = []
+    # Initial 3 calls are extract, outline, draft; round 1 has critique at index 3;
+    # subsequent rounds each have revise + critique.
+    cursor = 3
+    for round_idx in range(num_rounds):
+        count = 1 if round_idx == 0 else 2
+        slice_records = records[cursor : cursor + count]
+        cursor += count
+        total = sum(float(r.get("latency_ms", 0.0)) for r in slice_records)
+        latencies.append(round(total, 2))
+    return latencies
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run the full pipeline on a file and print the best draft and per-round summary."""
+    parser = argparse.ArgumentParser(
+        description="Run the full content pipeline with critique/revision rounds."
+    )
+    parser.add_argument("file", help="Path to the input text file.")
+    args = parser.parse_args(argv)
+
+    source = Path(args.file).read_text(encoding="utf-8")
+
+    llm_logger = logging.getLogger("app.llm")
+    previous_level = llm_logger.level
+    handler = _CaptureHandler()
+    llm_logger.addHandler(handler)
+    if llm_logger.level == logging.NOTSET or llm_logger.level > logging.INFO:
+        llm_logger.setLevel(logging.INFO)
+
+    try:
+        state = run_pipeline(source)
+    finally:
+        llm_logger.removeHandler(handler)
+        llm_logger.setLevel(previous_level)
+
+    best = final_draft(state)
+    latencies = _round_latencies(handler.records, len(state.reports))
+
+    print(best.model_dump_json(indent=2))
+    print(f"Stop reason: {state.stop_reason} (best_index={state.best_index})")
+    for idx, report in enumerate(state.reports):
+        latency = latencies[idx] if idx < len(latencies) else 0.0
+        print(
+            f"Round {idx + 1}: score={report.score}, "
+            f"issues={len(report.issues)}, latency_ms={latency:.2f}"
+        )
+
+
+if __name__ == "__main__":
+    main()
+=== C:\Dev\AI-Backend\Content-Pipeline\app\schemas.py ===
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class Entity(BaseModel):
+    name: str
+    role: str
+
+
+class Facts(BaseModel):
+    summary: str
+    key_points: list[str]
+    entities: list[Entity]
+    tone: str
+    notable_quotes: list[str]
+
+
+class OutlineSection(BaseModel):
+    heading: str
+    purpose: str
+    points_used: list[int]  # indices into Facts.key_points
+
+
+class Outline(BaseModel):
+    sections: list[OutlineSection]
+
+
+class Draft(BaseModel):
+    title: str
+    body: str
+
+
+class Issue(BaseModel):
+    type: str  # "faithfulness" | "coverage" | "tone" | "clarity"
+    description: str
+    quote: str  # the exact problem text from the draft
+
+
+class CriticReport(BaseModel):
+    score: int  # 1-10
+    issues: list[Issue]
+
+
+class StageLog(BaseModel):
+    name: str
+    latency_ms: float
+    retries_used: int
+    tokens: int
+    cache_hit: bool
+    round: int | None = None
+    score: int | None = None
+
+
+class PipelineState(BaseModel):
+    source: str
+    facts: Facts | None = None
+    outline: Outline | None = None
+    drafts: list[Draft] = []
+    reports: list[CriticReport] = []
+    stage_logs: list[StageLog] = []
+    round: int = 0
+    stop_reason: str | None = None  # "passed" | "max_rounds"
+    best_index: int | None = None
+
+
+class JudgeScore(BaseModel):
+    faithfulness: int = Field(ge=1, le=5)
+    coverage: int = Field(ge=1, le=5)
+    tone: int = Field(ge=1, le=5)
+    clarity: int = Field(ge=1, le=5)
+    reason: str
+
+
+class PairwiseResult(BaseModel):
+    winner: Literal["A", "B", "tie"]
+    reason: str
+=== C:\Dev\AI-Backend\Content-Pipeline\app\smoke.py ===
+import json
+import logging
+
+from pydantic import BaseModel
+
+from app.llm import call_llm
+
+
+class SmokeResponse(BaseModel):
+    answer: str
+
+
+class _CaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[dict[str, object]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            payload = json.loads(record.getMessage())
+            if isinstance(payload, dict):
+                self.records.append(payload)
+        except json.JSONDecodeError:
+            pass
+
+
+def main() -> None:
+    llm_logger = logging.getLogger("app.llm")
+    previous_level = llm_logger.level
+    handler = _CaptureHandler()
+    llm_logger.addHandler(handler)
+    if llm_logger.level == logging.NOTSET or llm_logger.level > logging.INFO:
+        llm_logger.setLevel(logging.INFO)
+
+    try:
+        result = call_llm("Reply with a short greeting.", SmokeResponse)
+    finally:
+        llm_logger.removeHandler(handler)
+        llm_logger.setLevel(previous_level)
+
+    meta = handler.records[-1] if handler.records else {}
+    print(f"Result: {result.model_dump()}")
+    print(f"Latency (ms): {meta.get('latency_ms', 'unknown')}")
+    print(
+        "Token usage: "
+        f"prompt_tokens={meta.get('prompt_tokens', 0)}, "
+        f"completion_tokens={meta.get('completion_tokens', 0)}"
+    )
+
+
+if __name__ == "__main__":
+    main()
+=== C:\Dev\AI-Backend\Content-Pipeline\app\__init__.py ===
+
+=== C:\Dev\AI-Backend\Content-Pipeline\evals\human.py ===
+import csv
+import json
+import math
+from pathlib import Path
+import random
+from typing import Any
+import uuid
+
+CRITERIA = ("faithfulness", "coverage", "tone", "clarity")
+
+
+def _pearson(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) < 2 or len(xs) != len(ys):
+        return None
+    mean_x = sum(xs) / len(xs)
+    mean_y = sum(ys) / len(ys)
+    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    den_x = math.sqrt(sum((x - mean_x) ** 2 for x in xs))
+    den_y = math.sqrt(sum((y - mean_y) ** 2 for y in ys))
+    if den_x == 0.0 or den_y == 0.0:
+        return None
+    return num / (den_x * den_y)
+
+
+def export_blind(run_json: Path | str) -> tuple[Path, Path]:
+    """Export blind CSV for human scoring and a separate id-to-system key file."""
+    run_path = Path(run_json)
+    data = json.loads(run_path.read_text(encoding="utf-8"))
+
+    rows: list[dict[str, str]] = []
+    key_entries: dict[str, dict[str, Any]] = {}
+
+    for item in data["items"]:
+        source_file = item["source_file"]
+        for system in ("baseline", "pipeline"):
+            entry_id = uuid.uuid4().hex[:8]
+            while entry_id in key_entries:
+                entry_id = uuid.uuid4().hex[:8]
+
+            draft = item[system]["draft"]
+            text = f"{draft['title']}\n\n{draft['body']}"
+            rows.append(
+                {
+                    "id": entry_id,
+                    "source_file": source_file,
+                    "text": text,
+                    "faithfulness": "",
+                    "coverage": "",
+                    "tone": "",
+                    "clarity": "",
+                }
+            )
+            key_entries[entry_id] = {
+                "source_file": source_file,
+                "system": system,
+                "judge_scores": item[system]["scores"],
+            }
+
+    random.shuffle(rows)
+
+    human_dir = Path("evals/human")
+    human_dir.mkdir(parents=True, exist_ok=True)
+    blind_csv = human_dir / "blind.csv"
+    key_file = human_dir / "key.json"
+
+    fieldnames = [
+        "id",
+        "source_file",
+        "text",
+        "faithfulness",
+        "coverage",
+        "tone",
+        "clarity",
+    ]
+    with blind_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    key_payload = {
+        "run_json": str(run_path),
+        "entries": key_entries,
+    }
+    key_file.write_text(json.dumps(key_payload, indent=2), encoding="utf-8")
+    return blind_csv, key_file
+
+
+def _load_key(csv_path: Path) -> dict[str, dict[str, Any]]:
+    candidate = csv_path.with_name("key.json")
+    if not candidate.exists():
+        candidate = Path("evals/human/key.json")
+    payload = json.loads(candidate.read_text(encoding="utf-8"))
+    return payload["entries"]
+
+
+def agreement(csv_path: Path | str) -> dict[str, Any]:
+    """Compute within-1-point share and Pearson correlation vs judge scores."""
+    path = Path(csv_path)
+    entries = _load_key(path)
+
+    with path.open("r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    per_criterion: dict[str, dict[str, float | int | None]] = {}
+    all_human: list[float] = []
+    all_judge: list[float] = []
+
+    for criterion in CRITERIA:
+        human_vals: list[float] = []
+        judge_vals: list[float] = []
+        for row in rows:
+            raw_val = (row.get(criterion) or "").strip()
+            if not raw_val:
+                continue
+            row_id = row["id"]
+            if row_id not in entries:
+                raise KeyError(f"Unknown id in blind CSV: {row_id}")
+            human_score = float(raw_val)
+            judge_score = float(entries[row_id]["judge_scores"][criterion])
+            human_vals.append(human_score)
+            judge_vals.append(judge_score)
+
+        within_1 = sum(
+            1 for h, j in zip(human_vals, judge_vals) if abs(h - j) <= 1.0
+        )
+        n = len(human_vals)
+        share = round(within_1 / n, 3) if n else 0.0
+        corr = _pearson(human_vals, judge_vals)
+        per_criterion[criterion] = {
+            "count": n,
+            "within_1_share": share,
+            "correlation": round(corr, 3) if corr is not None else None,
+        }
+        all_human.extend(human_vals)
+        all_judge.extend(judge_vals)
+
+    total_n = len(all_human)
+    overall_within_1 = (
+        round(
+            sum(1 for h, j in zip(all_human, all_judge) if abs(h - j) <= 1.0)
+            / total_n,
+            3,
+        )
+        if total_n
+        else 0.0
+    )
+    overall_corr = _pearson(all_human, all_judge)
+    result: dict[str, Any] = {
+        "per_criterion": per_criterion,
+        "overall_within_1_share": overall_within_1,
+        "overall_correlation": round(overall_corr, 3)
+        if overall_corr is not None
+        else None,
+    }
+
+    for criterion, metrics in per_criterion.items():
+        corr_str = (
+            f"{metrics['correlation']:.3f}"
+            if metrics["correlation"] is not None
+            else "N/A"
+        )
+        print(
+            f"{criterion}: within_1={metrics['within_1_share']:.3f}, "
+            f"correlation={corr_str} (n={metrics['count']})"
+        )
+    overall_corr_str = (
+        f"{result['overall_correlation']:.3f}"
+        if result["overall_correlation"] is not None
+        else "N/A"
+    )
+    print(
+        f"Overall: within_1={overall_within_1:.3f}, "
+        f"correlation={overall_corr_str}"
+    )
+    return result
+=== C:\Dev\AI-Backend\Content-Pipeline\evals\judge.py ===
+from app.config import load_settings
+from app.llm import call_llm
+from app.schemas import Draft, JudgeScore, PairwiseResult
+
+PROMPT_VERSION = "v1"
+
+SCORE_PROMPT = (
+    "You are an impartial evaluator. Score the draft against the source text "
+    "using the rubric below.\n"
+    "Score each criterion (faithfulness, coverage, tone, clarity) as an integer "
+    "from 1 to 5 and explain your reasoning.\n\n"
+    "Rubric:\n{rubric}\n\n"
+    "Source:\n{source}\n\n"
+    "Draft:\n{draft_json}"
+)
+
+COMPARE_PROMPT = (
+    "You are an impartial evaluator. Compare Draft A and Draft B against the "
+    "source text using the rubric below.\n"
+    "Return winner as 'A', 'B', or 'tie' and explain your reasoning.\n\n"
+    "Rubric:\n{rubric}\n\n"
+    "Source:\n{source}\n\n"
+    "Draft A:\n{draft_a_json}\n\n"
+    "Draft B:\n{draft_b_json}"
+)
+
+
+def score(
+    source: str,
+    draft: Draft,
+    rubric: str,
+    model: str | None = None,
+) -> JudgeScore:
+    """Score a Draft against a source and verbatim rubric using JUDGE_MODEL."""
+    settings = load_settings()
+    resolved_model = model or settings.judge_model
+    prompt = SCORE_PROMPT.format(
+        rubric=rubric,
+        source=source,
+        draft_json=draft.model_dump_json(indent=2),
+    )
+    return call_llm(
+        prompt=prompt,
+        schema=JudgeScore,
+        model=resolved_model,
+        temperature=0.0,
+    )
+
+
+def compare(
+    source: str,
+    draft_a: Draft,
+    draft_b: Draft,
+    rubric: str,
+    model: str | None = None,
+) -> PairwiseResult:
+    """Compare Draft A and Draft B against a source and verbatim rubric."""
+    settings = load_settings()
+    resolved_model = model or settings.judge_model
+    prompt = COMPARE_PROMPT.format(
+        rubric=rubric,
+        source=source,
+        draft_a_json=draft_a.model_dump_json(indent=2),
+        draft_b_json=draft_b.model_dump_json(indent=2),
+    )
+    return call_llm(
+        prompt=prompt,
+        schema=PairwiseResult,
+        model=resolved_model,
+        temperature=0.0,
+    )
+=== C:\Dev\AI-Backend\Content-Pipeline\evals\rubric.md ===
+
+=== C:\Dev\AI-Backend\Content-Pipeline\evals\run_eval.py ===
+import argparse
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+import time
+from typing import Any, Callable, Literal, TypeVar
+
+from app.baseline import baseline
+from app.checks import unsupported_numbers_vs_source
+from app.config import load_settings
+from app.orchestrator import final_draft, run_pipeline
+from app.schemas import Draft, JudgeScore, PairwiseResult
+from evals.judge import compare, score
+
+T = TypeVar("T")
+
+CRITERIA = ("faithfulness", "coverage", "tone", "clarity")
+
+
+class _CaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[dict[str, object]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            payload = json.loads(record.getMessage())
+            if isinstance(payload, dict):
+                self.records.append(payload)
+        except json.JSONDecodeError:
+            pass
+
+
+def resolve_pairwise(
+    ab: PairwiseResult,
+    ba: PairwiseResult,
+) -> Literal["pipeline", "baseline", "tie"]:
+    """Count a win only when both swapped orders agree; otherwise return tie."""
+    if ab.winner == "B" and ba.winner == "A":
+        return "pipeline"
+    if ab.winner == "A" and ba.winner == "B":
+        return "baseline"
+    return "tie"
+
+
+def _measure_call(
+    handler: _CaptureHandler,
+    fn: Callable[[], T],
+) -> tuple[T, float, int, int]:
+    handler.records.clear()
+    start = time.perf_counter()
+    result = fn()
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    prompt_tokens = sum(int(r.get("prompt_tokens", 0)) for r in handler.records)
+    completion_tokens = sum(
+        int(r.get("completion_tokens", 0)) for r in handler.records
+    )
+    return result, latency_ms, prompt_tokens, completion_tokens
+
+
+def _mean(values: list[float | int]) -> float:
+    if not values:
+        return 0.0
+    return round(sum(values) / len(values), 3)
+
+
+def _compute_judge2_agreement(items: list[dict[str, Any]]) -> dict[str, Any]:
+    per_criterion: dict[str, dict[str, float]] = {}
+    all_within_1: list[bool] = []
+    all_exact: list[bool] = []
+
+    for criterion in CRITERIA:
+        within_1: list[bool] = []
+        exact: list[bool] = []
+        for item in items:
+            for system in ("baseline", "pipeline"):
+                s1 = item[system]["scores"][criterion]
+                s2 = item[system]["scores_judge2"][criterion]
+                within_1.append(abs(s1 - s2) <= 1)
+                exact.append(s1 == s2)
+        all_within_1.extend(within_1)
+        all_exact.extend(exact)
+        n = len(within_1)
+        per_criterion[criterion] = {
+            "within_1": round(sum(within_1) / n, 3) if n else 0.0,
+            "exact": round(sum(exact) / n, 3) if n else 0.0,
+        }
+
+    total_n = len(all_within_1)
+    return {
+        "per_criterion": per_criterion,
+        "overall_within_1": round(sum(all_within_1) / total_n, 3) if total_n else 0.0,
+        "overall_exact": round(sum(all_exact) / total_n, 3) if total_n else 0.0,
+    }
+
+
+def _build_summary(
+    items: list[dict[str, Any]],
+    use_judge2: bool,
+) -> dict[str, Any]:
+    mean_scores: dict[str, dict[str, float]] = {"baseline": {}, "pipeline": {}}
+    for system in ("baseline", "pipeline"):
+        for criterion in CRITERIA:
+            mean_scores[system][criterion] = _mean(
+                [item[system]["scores"][criterion] for item in items]
+            )
+
+    outcomes = [item["pairwise"]["outcome"] for item in items]
+    pairwise_summary = {
+        "pipeline_wins": outcomes.count("pipeline"),
+        "ties": outcomes.count("tie"),
+        "baseline_wins": outcomes.count("baseline"),
+    }
+
+    total_unsupported = {
+        system: sum(len(item[system]["unsupported_numbers"]) for item in items)
+        for system in ("baseline", "pipeline")
+    }
+    mean_latency_ms = {
+        system: _mean([item[system]["latency_ms"] for item in items])
+        for system in ("baseline", "pipeline")
+    }
+    mean_tokens = {
+        system: _mean([item[system]["total_tokens"] for item in items])
+        for system in ("baseline", "pipeline")
+    }
+
+    summary: dict[str, Any] = {
+        "count": len(items),
+        "mean_scores": mean_scores,
+        "pairwise": pairwise_summary,
+        "total_unsupported_numbers": total_unsupported,
+        "mean_latency_ms": mean_latency_ms,
+        "mean_tokens": mean_tokens,
+    }
+    if use_judge2:
+        summary["judge2_agreement"] = _compute_judge2_agreement(items)
+    return summary
+
+
+def _print_summary(summary: dict[str, Any], output_path: Path) -> None:
+    print(f"{'Metric':<24} {'Baseline':>12} {'Pipeline':>12}")
+    print("-" * 50)
+    for criterion in CRITERIA:
+        b_val = summary["mean_scores"]["baseline"][criterion]
+        p_val = summary["mean_scores"]["pipeline"][criterion]
+        print(f"{'mean_' + criterion:<24} {b_val:>12.3f} {p_val:>12.3f}")
+
+    b_unsup = summary["total_unsupported_numbers"]["baseline"]
+    p_unsup = summary["total_unsupported_numbers"]["pipeline"]
+    print(f"{'unsupported_numbers':<24} {b_unsup:>12d} {p_unsup:>12d}")
+
+    b_lat = summary["mean_latency_ms"]["baseline"]
+    p_lat = summary["mean_latency_ms"]["pipeline"]
+    print(f"{'mean_latency_ms':<24} {b_lat:>12.2f} {p_lat:>12.2f}")
+
+    b_tok = summary["mean_tokens"]["baseline"]
+    p_tok = summary["mean_tokens"]["pipeline"]
+    print(f"{'mean_tokens':<24} {b_tok:>12.1f} {p_tok:>12.1f}")
+
+    pw = summary["pairwise"]
+    print(
+        f"\nPairwise (pipeline): win={pw['pipeline_wins']}, "
+        f"tie={pw['ties']}, loss={pw['baseline_wins']}"
+    )
+
+    if "judge2_agreement" in summary:
+        j2 = summary["judge2_agreement"]
+        print(
+            f"Judge2 agreement: within_1={j2['overall_within_1']:.3f}, "
+            f"exact={j2['overall_exact']:.3f}"
+        )
+        for criterion, metrics in j2["per_criterion"].items():
+            print(
+                f"  {criterion}: within_1={metrics['within_1']:.3f}, "
+                f"exact={metrics['exact']:.3f}"
+            )
+
+    print(f"Saved results to {output_path}")
+
+
+def run_evaluation(
+    limit: int | None = None,
+    use_judge2: bool = False,
+) -> Path:
+    """Run baseline vs pipeline evaluation on evals/data/*.txt and save results."""
+    settings = load_settings()
+    if use_judge2 and not settings.judge_model_2:
+        raise ValueError("JUDGE_MODEL_2 must be configured in .env when using --judge2.")
+
+    rubric = Path("evals/rubric.md").read_text(encoding="utf-8")
+    data_files = sorted(Path("evals/data").glob("*.txt"))
+    if limit is not None:
+        if limit <= 0:
+            raise ValueError("--limit must be a positive integer")
+        data_files = data_files[:limit]
+
+    llm_logger = logging.getLogger("app.llm")
+    previous_level = llm_logger.level
+    handler = _CaptureHandler()
+    llm_logger.addHandler(handler)
+    if llm_logger.level == logging.NOTSET or llm_logger.level > logging.INFO:
+        llm_logger.setLevel(logging.INFO)
+
+    items: list[dict[str, Any]] = []
+    try:
+        for file_path in data_files:
+            source = file_path.read_text(encoding="utf-8")
+
+            b_draft, b_lat, b_pt, b_ct = _measure_call(
+                handler,
+                lambda s=source: baseline(s),
+            )
+            state, p_lat, p_pt, p_ct = _measure_call(
+                handler,
+                lambda s=source: run_pipeline(s),
+            )
+            p_draft: Draft = final_draft(state)
+
+            b_score: JudgeScore = score(source, b_draft, rubric)
+            p_score: JudgeScore = score(source, p_draft, rubric)
+
+            ab = compare(source, b_draft, p_draft, rubric)
+            ba = compare(source, p_draft, b_draft, rubric)
+            outcome = resolve_pairwise(ab, ba)
+
+            b_entry: dict[str, Any] = {
+                "draft": b_draft.model_dump(),
+                "latency_ms": b_lat,
+                "prompt_tokens": b_pt,
+                "completion_tokens": b_ct,
+                "total_tokens": b_pt + b_ct,
+                "scores": b_score.model_dump(),
+                "unsupported_numbers": unsupported_numbers_vs_source(source, b_draft),
+            }
+            p_entry: dict[str, Any] = {
+                "draft": p_draft.model_dump(),
+                "latency_ms": p_lat,
+                "prompt_tokens": p_pt,
+                "completion_tokens": p_ct,
+                "total_tokens": p_pt + p_ct,
+                "rounds": state.round,
+                "stop_reason": state.stop_reason,
+                "scores": p_score.model_dump(),
+                "unsupported_numbers": unsupported_numbers_vs_source(source, p_draft),
+            }
+
+            if use_judge2:
+                b_j2 = score(source, b_draft, rubric, model=settings.judge_model_2)
+                p_j2 = score(source, p_draft, rubric, model=settings.judge_model_2)
+                b_entry["scores_judge2"] = b_j2.model_dump()
+                p_entry["scores_judge2"] = p_j2.model_dump()
+
+            items.append(
+                {
+                    "source_file": file_path.name,
+                    "baseline": b_entry,
+                    "pipeline": p_entry,
+                    "pairwise": {
+                        "ab": ab.model_dump(),
+                        "ba": ba.model_dump(),
+                        "outcome": outcome,
+                    },
+                }
+            )
+    finally:
+        llm_logger.removeHandler(handler)
+        llm_logger.setLevel(previous_level)
+
+    now = datetime.now(timezone.utc)
+    timestamp = now.strftime("%Y%m%d_%H%M%S")
+    summary = _build_summary(items, use_judge2=use_judge2)
+    payload = {
+        "timestamp": now.isoformat(),
+        "rubric_path": "evals/rubric.md",
+        "models": {
+            "pipeline": settings.pipeline_model,
+            "critic": settings.critic_model,
+            "judge": settings.judge_model,
+            "judge_2": settings.judge_model_2 if use_judge2 else None,
+        },
+        "items": items,
+        "summary": summary,
+    }
+
+    results_dir = Path("evals/results")
+    results_dir.mkdir(parents=True, exist_ok=True)
+    output_path = results_dir / f"run_{timestamp}.json"
+    output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    _print_summary(summary, output_path)
+    return output_path
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entrypoint for running the evaluation suite."""
+    parser = argparse.ArgumentParser(
+        description="Evaluate baseline vs pipeline across evals/data/*.txt."
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Limit evaluation to the first N source files.",
+    )
+    parser.add_argument(
+        "--judge2",
+        action="store_true",
+        help="Repeat scoring with JUDGE_MODEL_2 and report agreement.",
+    )
+    args = parser.parse_args(argv)
+    run_evaluation(limit=args.limit, use_judge2=args.judge2)
+
+
+if __name__ == "__main__":
+    main()
+=== C:\Dev\AI-Backend\Content-Pipeline\src\content_pipeline\__init__.py ===
+def main() -> None:
+    print("Hello from content-pipeline!")
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\test_api.py ===
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+import threading
+from typing import Any
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+
+import app.api as api_module
+from app.api import app
+import app.llm as llm_module
+from app.llm import set_transport
+from app.schemas import (
+    CriticReport,
+    Draft,
+    Entity,
+    Facts,
+    Outline,
+    OutlineSection,
+)
+
+
+def _chat_completion_payload(
+    content: str,
+    model: str = "llama-3.3-70b-versatile",
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-api-test",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 20,
+            "completion_tokens": 10,
+            "total_tokens": 30,
+        },
+    }
+
+
+def _write_env(tmp_path: Path, **overrides: str) -> None:
+    config = {
+        "GROQ_API_KEY": "gsk_super_secret_api_key",
+        "PIPELINE_MODEL": "llama-3.3-70b-versatile",
+        "JUDGE_MODEL": "llama-3.1-8b-instant",
+        "CACHE_ENABLED": "false",
+        "MAX_VALIDATION_RETRIES": "1",
+        "MAX_SOURCE_CHARS": "200",
+        "MAX_CONCURRENT_RUNS": "2",
+        "LOG_CONTENT": "false",
+        "REQUESTS_PER_MINUTE": "100",
+    }
+    config.update(overrides)
+    (tmp_path / ".env").write_text(
+        "\n".join(f"{k}={v}" for k, v in config.items()),
+        encoding="utf-8",
+    )
+
+
+def _happy_responses() -> list[str]:
+    facts = Facts(
+        summary="Acme launched Widget 2.0 in May.",
+        key_points=["Widget 2.0 launched in May."],
+        entities=[Entity(name="Acme", role="company")],
+        tone="informative",
+        notable_quotes=[],
+    )
+    outline = Outline(
+        sections=[
+            OutlineSection(heading="Launch", purpose="Overview", points_used=[0])
+        ]
+    )
+    draft = Draft(
+        title="Widget 2.0 Launch",
+        body="Acme launched Widget 2.0 in May.",
+    )
+    report = CriticReport(score=9, issues=[])
+    return [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft.model_dump_json(),
+        report.model_dump_json(),
+    ]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(llm_module, "_bucket", None)
+    monkeypatch.setattr(llm_module, "_bucket_rpm", None)
+    monkeypatch.setattr(api_module, "_semaphore", None)
+    monkeypatch.setattr(api_module, "_semaphore_limit", None)
+    set_transport(None)
+    yield
+    set_transport(None)
+
+
+def test_health_returns_ok() -> None:
+    client = TestClient(app)
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_generate_success_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    responses = _happy_responses()
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    client = TestClient(app)
+
+    with caplog.at_level(logging.INFO):
+        resp = client.post(
+            "/generate",
+            json={"text": "PRIVATE_INPUT_TEXT Acme launched Widget 2.0 in May."},
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert set(data.keys()) == {
+        "run_id",
+        "final_draft",
+        "stop_reason",
+        "rounds",
+        "total_latency_ms",
+        "total_tokens",
+    }
+    assert data["final_draft"]["title"] == "Widget 2.0 Launch"
+    assert data["stop_reason"] == "passed"
+    assert data["rounds"] == 1
+    assert data["total_tokens"] == 120
+
+    run_id = data["run_id"]
+    app_logs = [
+        json.loads(r.message)
+        for r in caplog.records
+        if r.name in {"app.llm", "app.orchestrator"}
+    ]
+    assert len(app_logs) == 9  # 4 llm + 4 stages + 1 summary
+    assert all(entry["run_id"] == run_id for entry in app_logs)
+    raw_logs = "\n".join(r.message for r in caplog.records)
+    assert "PRIVATE_INPUT_TEXT" not in raw_logs
+    assert "Widget 2.0 Launch" not in raw_logs
+
+
+def test_generate_debug_includes_stage_logs_drafts_and_reports() -> None:
+    responses = _happy_responses()
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    client = TestClient(app)
+
+    resp = client.post(
+        "/generate",
+        json={"text": "Acme launched Widget 2.0 in May.", "debug": True},
+    )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert [s["name"] for s in data["stage_logs"]] == [
+        "extract",
+        "outline",
+        "draft",
+        "critique",
+    ]
+    assert len(data["drafts"]) == 1
+    assert len(data["reports"]) == 1
+    assert data["reports"][0]["score"] == 9
+
+
+@pytest.mark.parametrize("bad_text", ["", "   \n\t  "])
+def test_generate_empty_text_returns_422(bad_text: str) -> None:
+    client = TestClient(app)
+    resp = client.post("/generate", json={"text": bad_text})
+    assert resp.status_code == 422
+
+
+def test_generate_overlong_text_returns_422() -> None:
+    client = TestClient(app)
+    resp = client.post("/generate", json={"text": "x" * 201})
+    assert resp.status_code == 422
+    assert "MAX_SOURCE_CHARS" in resp.json()["detail"]
+
+
+def test_generate_validation_failure_returns_502_with_run_id_and_no_trace() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload("not-valid-json"))
+
+    set_transport(httpx.MockTransport(handler))
+    client = TestClient(app)
+
+    resp = client.post("/generate", json={"text": "Acme launched Widget 2.0."})
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert "run_id" in body
+    assert "detail" in body
+    assert "Traceback" not in resp.text
+    assert "not-valid-json" not in resp.text
+
+
+def test_generate_auth_error_returns_500_without_api_key() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"message": "bad key"}},
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    client = TestClient(app)
+
+    resp = client.post("/generate", json={"text": "Acme launched Widget 2.0."})
+
+    assert resp.status_code == 500
+    assert "gsk_super_secret_api_key" not in resp.text
+    assert "Traceback" not in resp.text
+
+
+def test_generate_unexpected_error_returns_500_with_only_run_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("secret internal failure")
+
+    monkeypatch.setattr(api_module, "run_pipeline", boom)
+    client = TestClient(app)
+
+    resp = client.post("/generate", json={"text": "Acme launched Widget 2.0."})
+
+    assert resp.status_code == 500
+    body = resp.json()
+    assert list(body.keys()) == ["run_id"]
+    assert "secret internal failure" not in resp.text
+    assert "Traceback" not in resp.text
+
+
+def test_generate_concurrency_limit_returns_429(tmp_path: Path) -> None:
+    _write_env(tmp_path, MAX_CONCURRENT_RUNS="2")
+
+    in_flight_started = threading.Event()
+    in_flight_count = 0
+    count_lock = threading.Lock()
+    release_event = threading.Event()
+
+    def slow_handler(_: httpx.Request) -> httpx.Response:
+        nonlocal in_flight_count
+        with count_lock:
+            in_flight_count += 1
+            if in_flight_count >= 2:
+                in_flight_started.set()
+        release_event.wait(timeout=5.0)
+        return httpx.Response(200, json=_chat_completion_payload("unused"))
+
+    # Use per-thread sequential responses after holding on the first call
+    call_lock = threading.Lock()
+    thread_queues: dict[int, list[str]] = {}
+
+    def coordinated_handler(_: httpx.Request) -> httpx.Response:
+        nonlocal in_flight_count
+        tid = threading.get_ident()
+        with call_lock:
+            if tid not in thread_queues:
+                thread_queues[tid] = _happy_responses()
+                in_flight_count += 1
+                if in_flight_count == 2:
+                    in_flight_started.set()
+            content = thread_queues[tid].pop(0)
+        release_event.wait(timeout=5.0)
+        return httpx.Response(200, json=_chat_completion_payload(content))
+
+    set_transport(httpx.MockTransport(coordinated_handler))
+    client = TestClient(app)
+
+    results: list[int] = []
+
+    def make_request() -> None:
+        r = client.post("/generate", json={"text": "Acme launched Widget 2.0."})
+        results.append(r.status_code)
+
+    t1 = threading.Thread(target=make_request)
+    t2 = threading.Thread(target=make_request)
+    t1.start()
+    t2.start()
+
+    assert in_flight_started.wait(timeout=5.0)
+    resp_429 = client.post("/generate", json={"text": "Acme launched Widget 2.0."})
+    assert resp_429.status_code == 429
+    assert "run_id" in resp_429.json()
+
+    release_event.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert results == [200, 200]
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\test_baseline.py ===
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from app import baseline as baseline_module
+from app.baseline import BASELINE_PROMPT, PROMPT_VERSION, baseline
+import app.llm as llm_module
+from app.llm import set_transport
+from app.schemas import Draft
+
+
+def _chat_completion_payload(
+    content: str,
+    model: str = "llama-3.3-70b-versatile",
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-baseline-test",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 20,
+            "completion_tokens": 10,
+            "total_tokens": 30,
+        },
+    }
+
+
+def _write_env(tmp_path: Path, **overrides: str) -> None:
+    config = {
+        "GROQ_API_KEY": "gsk_test_key",
+        "PIPELINE_MODEL": "llama-3.3-70b-versatile",
+        "JUDGE_MODEL": "llama-3.1-8b-instant",
+        "CACHE_ENABLED": "false",
+        "MAX_SOURCE_CHARS": "200",
+    }
+    config.update(overrides)
+    (tmp_path / ".env").write_text(
+        "\n".join(f"{k}={v}" for k, v in config.items()),
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(llm_module, "_bucket", None)
+    monkeypatch.setattr(llm_module, "_bucket_rpm", None)
+    set_transport(None)
+    yield
+    set_transport(None)
+
+
+def test_baseline_makes_exactly_one_llm_call() -> None:
+    assert PROMPT_VERSION == "v1"
+    assert isinstance(BASELINE_PROMPT, str)
+
+    expected = Draft(
+        title="Widget 2.0 Launch",
+        body="Acme launched Widget 2.0 in May, though availability remains limited.",
+    )
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(expected.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = baseline("Acme launched Widget 2.0 in May; availability may vary.")
+
+    assert result == expected
+    assert len(captured) == 1
+    assert captured[0]["model"] == "llama-3.3-70b-versatile"
+    prompt = captured[0]["messages"][0]["content"]
+    assert "Acme launched Widget 2.0 in May; availability may vary." in prompt
+    assert "caveats" in prompt.lower()
+    assert "invent numbers" in prompt.lower()
+
+
+def test_baseline_rejects_overlong_source(tmp_path: Path) -> None:
+    _write_env(tmp_path, MAX_SOURCE_CHARS="10")
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=_chat_completion_payload("{}"))
+
+    set_transport(httpx.MockTransport(handler))
+
+    with pytest.raises(ValueError, match="MAX_SOURCE_CHARS"):
+        baseline("12345678901")
+
+    assert calls == 0
+
+
+def test_baseline_cli_prints_draft_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_file = tmp_path / "source.txt"
+    source_file.write_text("Acme launched Widget 2.0 in May.", encoding="utf-8")
+
+    expected = Draft(title="Widget 2.0", body="Acme launched Widget 2.0 in May.")
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(expected.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    baseline_module.main([str(source_file)])
+
+    assert calls == 1
+    output = capsys.readouterr().out
+    assert json.loads(output) == expected.model_dump()
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\test_config.py ===
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.config import Settings, load_settings
+
+
+def test_load_settings_reads_values_from_env_file(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "GROQ_API_KEY=gsk_test_key",
+                "PIPELINE_MODEL=llama-3.3-70b-versatile",
+                "JUDGE_MODEL=llama-3.1-8b-instant",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = load_settings(env_file)
+
+    assert isinstance(settings, Settings)
+    assert settings.groq_api_key == "gsk_test_key"
+    assert settings.pipeline_model == "llama-3.3-70b-versatile"
+    assert settings.judge_model == "llama-3.1-8b-instant"
+    assert settings.max_validation_retries == 2
+    assert settings.max_backoff_retries == 4
+    assert settings.requests_per_minute == 20
+    assert settings.cache_enabled is True
+    assert settings.structured_mode == "json_schema"
+    assert settings.max_source_chars == 20_000
+    assert settings.pass_score == 8
+    assert settings.max_rounds == 3
+    assert settings.critic_model == "llama-3.3-70b-versatile"
+    assert settings.judge_model_2 is None
+    assert settings.max_concurrent_runs == 2
+    assert settings.log_content is False
+
+
+def test_load_settings_overrides_optional_values(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "GROQ_API_KEY=gsk_test_key",
+                "PIPELINE_MODEL=llama-3.3-70b-versatile",
+                "JUDGE_MODEL=llama-3.1-8b-instant",
+                "JUDGE_MODEL_2=llama-3.3-70b-versatile",
+                "CRITIC_MODEL=llama-3.1-70b-specdec",
+                "MAX_VALIDATION_RETRIES=3",
+                "MAX_BACKOFF_RETRIES=5",
+                "REQUESTS_PER_MINUTE=10",
+                "CACHE_ENABLED=false",
+                "STRUCTURED_MODE=json_object",
+                "MAX_SOURCE_CHARS=5000",
+                "PASS_SCORE=9",
+                "MAX_ROUNDS=4",
+                "MAX_CONCURRENT_RUNS=5",
+                "LOG_CONTENT=true",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = load_settings(env_file)
+
+    assert settings.judge_model_2 == "llama-3.3-70b-versatile"
+    assert settings.critic_model == "llama-3.1-70b-specdec"
+    assert settings.max_validation_retries == 3
+    assert settings.max_backoff_retries == 5
+    assert settings.requests_per_minute == 10
+    assert settings.cache_enabled is False
+    assert settings.structured_mode == "json_object"
+    assert settings.max_source_chars == 5000
+    assert settings.pass_score == 9
+    assert settings.max_rounds == 4
+    assert settings.max_concurrent_runs == 5
+    assert settings.log_content is True
+
+
+def test_load_settings_rejects_invalid_structured_mode(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "GROQ_API_KEY=gsk_test_key",
+                "PIPELINE_MODEL=llama-3.3-70b-versatile",
+                "JUDGE_MODEL=llama-3.1-8b-instant",
+                "STRUCTURED_MODE=xml",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_settings(env_file)
+
+
+def test_load_settings_fails_when_env_file_is_missing(tmp_path: Path) -> None:
+    missing_env = tmp_path / ".env"
+
+    with pytest.raises(ValidationError):
+        load_settings(missing_env)
+
+
+@pytest.mark.parametrize(
+    "missing_key",
+    ["GROQ_API_KEY", "PIPELINE_MODEL", "JUDGE_MODEL"],
+)
+def test_load_settings_has_no_defaults_for_missing_keys(
+    tmp_path: Path,
+    missing_key: str,
+) -> None:
+    entries = {
+        "GROQ_API_KEY": "gsk_test_key",
+        "PIPELINE_MODEL": "llama-3.3-70b-versatile",
+        "JUDGE_MODEL": "llama-3.1-8b-instant",
+    }
+    entries.pop(missing_key)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(f"{key}={value}" for key, value in entries.items()),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_settings(env_file)
+
+
+@pytest.mark.parametrize("empty_value", ["", "   "])
+def test_load_settings_rejects_empty_values(
+    tmp_path: Path,
+    empty_value: str,
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"GROQ_API_KEY={empty_value}",
+                "PIPELINE_MODEL=llama-3.3-70b-versatile",
+                "JUDGE_MODEL=llama-3.1-8b-instant",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_settings(env_file)
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\test_edge_cases.py ===
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+import httpx
+from pydantic import BaseModel
+import pytest
+
+import app.api as api_module
+from app.api import app
+from app.baseline import baseline
+import app.llm as llm_module
+from app.llm import LLMValidationError, call_llm, set_transport
+from app.orchestrator import final_draft, run_pipeline
+from app.schemas import (
+    CriticReport,
+    Draft,
+    Entity,
+    Facts,
+    Issue,
+    JudgeScore,
+    Outline,
+    OutlineSection,
+    PairwiseResult,
+)
+from app.stages.extractor import extract
+from app.stages.outliner import make_outline
+from evals.judge import score
+from evals.run_eval import resolve_pairwise, run_evaluation
+
+
+def _chat_completion_payload(
+    content: str,
+    model: str = "llama-3.3-70b-versatile",
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-edge-test",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 10,
+            "total_tokens": 25,
+        },
+    }
+
+
+def _write_env(tmp_path: Path, **overrides: str) -> None:
+    config = {
+        "GROQ_API_KEY": "gsk_edge_secret_placeholder",
+        "PIPELINE_MODEL": "llama-3.3-70b-versatile",
+        "JUDGE_MODEL": "llama-3.1-8b-instant",
+        "CACHE_ENABLED": "false",
+        "MAX_VALIDATION_RETRIES": "2",
+        "MAX_SOURCE_CHARS": "50",
+        "PASS_SCORE": "8",
+        "MAX_ROUNDS": "3",
+        "LOG_CONTENT": "false",
+        "REQUESTS_PER_MINUTE": "100",
+    }
+    config.update(overrides)
+    (tmp_path / ".env").write_text(
+        "\n".join(f"{k}={v}" for k, v in config.items()),
+        encoding="utf-8",
+    )
+
+
+def _sample_facts() -> Facts:
+    return Facts(
+        summary="Acme launched Widget 2.0 in May.",
+        key_points=["Widget 2.0 launched in May."],
+        entities=[Entity(name="Acme", role="company")],
+        tone="informative",
+        notable_quotes=[],
+    )
+
+
+def _sample_outline() -> Outline:
+    return Outline(
+        sections=[
+            OutlineSection(heading="Launch", purpose="Overview", points_used=[0])
+        ]
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    if request.node.get_closest_marker("live") is not None:
+        set_transport(None)
+        yield
+        return
+
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(llm_module, "_bucket", None)
+    monkeypatch.setattr(llm_module, "_bucket_rpm", None)
+    monkeypatch.setattr(api_module, "_semaphore", None)
+    monkeypatch.setattr(api_module, "_semaphore_limit", None)
+    set_transport(None)
+    yield
+    set_transport(None)
+
+
+@pytest.mark.parametrize("empty_source", ["", "   ", "\n\t  "])
+def test_edge_empty_or_whitespace_source_returns_422(empty_source: str) -> None:
+    client = TestClient(app)
+    resp = client.post("/generate", json={"text": empty_source})
+    assert resp.status_code == 422
+
+
+def test_edge_source_over_max_source_chars_raises_expected_error() -> None:
+    overlong = "a" * 51
+
+    with pytest.raises(ValueError, match="MAX_SOURCE_CHARS"):
+        extract(overlong)
+
+    with pytest.raises(ValueError, match="MAX_SOURCE_CHARS"):
+        baseline(overlong)
+
+    client = TestClient(app)
+    resp = client.post("/generate", json={"text": overlong})
+    assert resp.status_code == 422
+    assert "MAX_SOURCE_CHARS" in resp.json()["detail"]
+
+
+def test_edge_invalid_json_every_attempt_raises_after_retry_limit() -> None:
+    class SimpleSchema(BaseModel):
+        answer: str
+
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(f"{{invalid-json-{calls}"),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with pytest.raises(LLMValidationError) as exc_info:
+        call_llm("Prompt", SimpleSchema)
+
+    assert calls == 3  # 1 initial + MAX_VALIDATION_RETRIES (2)
+    assert exc_info.value.raw_output == "{invalid-json-3"
+
+
+def test_edge_critic_never_passes_stops_at_max_rounds_returns_best() -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    d1 = Draft(title="Draft Alpha", body="Acme launched Widget 2.0 in May.")
+    d2 = Draft(title="Draft Beta", body="Acme launched Widget 2.0 in May!")
+    d3 = Draft(title="Draft Gamma", body="Acme launched Widget 2.0 in May.")
+    r1 = CriticReport(
+        score=5,
+        issues=[Issue(type="coverage", description="Thin", quote="May.")],
+    )
+    r2 = CriticReport(
+        score=7,
+        issues=[Issue(type="clarity", description="Minor polish", quote="May!")],
+    )
+    r3 = CriticReport(
+        score=6,
+        issues=[Issue(type="tone", description="Flat", quote="May.")],
+    )
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        d1.model_dump_json(),
+        r1.model_dump_json(),
+        d2.model_dump_json(),
+        r2.model_dump_json(),
+        d3.model_dump_json(),
+        r3.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    state = run_pipeline("Acme launched Widget 2.0 in May.")
+
+    assert state.stop_reason == "max_rounds"
+    assert state.round == 3
+    assert state.best_index == 1
+    assert final_draft(state) == d2
+
+
+def test_edge_lower_scoring_revision_does_not_become_final_draft() -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    d1 = Draft(title="First", body="Acme launched Widget 2.0 in May.")
+    d2 = Draft(title="Second", body="Acme launched Widget 2.0.")
+    d3 = Draft(title="Third", body="Widget 2.0.")
+    r1 = CriticReport(
+        score=7,
+        issues=[Issue(type="clarity", description="Minor", quote="May.")],
+    )
+    r2 = CriticReport(
+        score=3,
+        issues=[Issue(type="coverage", description="Incomplete", quote="2.0.")],
+    )
+    r3 = CriticReport(
+        score=4,
+        issues=[Issue(type="coverage", description="Too brief", quote="2.0.")],
+    )
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        d1.model_dump_json(),
+        r1.model_dump_json(),
+        d2.model_dump_json(),
+        r2.model_dump_json(),
+        d3.model_dump_json(),
+        r3.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    state = run_pipeline("Acme launched Widget 2.0 in May.")
+
+    assert state.best_index == 0
+    assert final_draft(state) == d1
+
+
+def test_edge_outliner_out_of_range_index_raises_clear_error() -> None:
+    facts = _sample_facts()  # 1 key_point -> valid index 0 only
+    bad_outline = Outline(
+        sections=[
+            OutlineSection(
+                heading="Overview",
+                purpose="Bad index",
+                points_used=[2],
+            )
+        ]
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(bad_outline.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with pytest.raises(ValueError, match="out-of-range point index 2"):
+        make_outline(facts)
+
+
+def test_edge_judge_score_outside_1_to_5_rejected_and_retried() -> None:
+    draft = Draft(title="Launch", body="Acme launched Widget 2.0 in May.")
+    out_of_range = json.dumps(
+        {
+            "faithfulness": 6,
+            "coverage": 4,
+            "tone": 4,
+            "clarity": 4,
+            "reason": "too high",
+        }
+    )
+    valid = JudgeScore(
+        faithfulness=5,
+        coverage=4,
+        tone=4,
+        clarity=4,
+        reason="valid",
+    ).model_dump_json()
+
+    responses = [out_of_range, valid]
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    result = score("Acme launched Widget 2.0 in May.", draft, "Rubric")
+
+    assert calls == 2
+    assert result.faithfulness == 5
+
+
+def test_edge_pairwise_disagreeing_orders_counted_as_tie(tmp_path: Path) -> None:
+    assert (
+        resolve_pairwise(
+            PairwiseResult(winner="A", reason="first"),
+            PairwiseResult(winner="A", reason="position bias"),
+        )
+        == "tie"
+    )
+    assert (
+        resolve_pairwise(
+            PairwiseResult(winner="B", reason="second"),
+            PairwiseResult(winner="B", reason="position bias"),
+        )
+        == "tie"
+    )
+
+    (tmp_path / "evals" / "data").mkdir(parents=True)
+    (tmp_path / "evals" / "data" / "doc.txt").write_text(
+        "Acme launched Widget 2.0 in May.",
+        encoding="utf-8",
+    )
+    (tmp_path / "evals" / "rubric.md").write_text("Rubric", encoding="utf-8")
+
+    b_draft = Draft(title="B", body="Acme launched Widget 2.0 in May.")
+    facts = _sample_facts()
+    outline = _sample_outline()
+    p_draft = Draft(title="P", body="Acme launched Widget 2.0 in May.")
+    c_report = CriticReport(score=9, issues=[])
+    j_score = JudgeScore(faithfulness=5, coverage=4, tone=4, clarity=4, reason="ok")
+    ab = PairwiseResult(winner="A", reason="prefers first position")
+    ba = PairwiseResult(winner="A", reason="prefers first position")
+
+    responses = [
+        b_draft.model_dump_json(),
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        p_draft.model_dump_json(),
+        c_report.model_dump_json(),
+        j_score.model_dump_json(),
+        j_score.model_dump_json(),
+        ab.model_dump_json(),
+        ba.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    result_path = run_evaluation(limit=1)
+    saved = json.loads(result_path.read_text(encoding="utf-8"))
+
+    assert saved["items"][0]["pairwise"]["outcome"] == "tie"
+    assert saved["summary"]["pairwise"] == {
+        "pipeline_wins": 0,
+        "ties": 1,
+        "baseline_wins": 0,
+    }
+
+
+def test_edge_api_never_includes_stack_traces_or_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(app)
+
+    # 1) Validation failure -> 502
+    set_transport(
+        httpx.MockTransport(
+            lambda _: httpx.Response(200, json=_chat_completion_payload("bad-json"))
+        )
+    )
+    r_502 = client.post("/generate", json={"text": "Acme launched Widget 2.0."})
+    assert r_502.status_code == 502
+    assert "Traceback" not in r_502.text
+    assert "gsk_edge_secret_placeholder" not in r_502.text
+
+    # 2) Auth error -> 500 without secret
+    set_transport(
+        httpx.MockTransport(
+            lambda _: httpx.Response(401, json={"error": {"message": "bad key"}})
+        )
+    )
+    r_auth = client.post("/generate", json={"text": "Acme launched Widget 2.0."})
+    assert r_auth.status_code == 500
+    assert "Traceback" not in r_auth.text
+    assert "gsk_edge_secret_placeholder" not in r_auth.text
+
+    # 3) Unexpected error -> 500 with only run_id
+    def boom(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("internal stack secret gsk_edge_secret_placeholder")
+
+    monkeypatch.setattr(api_module, "run_pipeline", boom)
+    r_500 = client.post("/generate", json={"text": "Acme launched Widget 2.0."})
+    assert r_500.status_code == 500
+    assert list(r_500.json().keys()) == ["run_id"]
+    assert "Traceback" not in r_500.text
+    assert "gsk_edge_secret_placeholder" not in r_500.text
+
+
+def test_edge_source_text_absent_from_logs_when_log_content_false(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    draft = Draft(title="Public", body="Acme launched Widget 2.0 in May.")
+    report = CriticReport(score=9, issues=[])
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft.model_dump_json(),
+        report.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    client = TestClient(app)
+
+    secret_source = "UNIQUE_PRIVATE_SOURCE_SENTINEL_XYZ"
+    with caplog.at_level(logging.INFO):
+        resp = client.post("/generate", json={"text": secret_source})
+
+    assert resp.status_code == 200
+    all_log_text = "\n".join(record.getMessage() for record in caplog.records)
+    assert secret_source not in all_log_text
+    assert "gsk_edge_secret_placeholder" not in all_log_text
+
+
+@pytest.mark.live
+@pytest.mark.skipif(
+    os.getenv("RUN_LIVE_TESTS") != "1",
+    reason="Set RUN_LIVE_TESTS=1 to run live tests",
+)
+def test_live_smoke() -> None:
+    class LiveAnswer(BaseModel):
+        answer: str
+
+    result = call_llm("Reply with the single word ok.", LiveAnswer)
+    assert isinstance(result.answer, str)
+    assert result.answer.strip() != ""
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\test_evals.py ===
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+from pydantic import ValidationError
+import pytest
+
+from app.checks import unsupported_numbers_vs_source
+import app.llm as llm_module
+from app.llm import LLMValidationError, set_transport
+from app.schemas import (
+    CriticReport,
+    Draft,
+    Entity,
+    Facts,
+    JudgeScore,
+    Outline,
+    OutlineSection,
+    PairwiseResult,
+)
+from evals.human import agreement, export_blind
+from evals.judge import compare, score
+from evals.run_eval import main as run_eval_main, resolve_pairwise
+
+
+def _chat_completion_payload(
+    content: str,
+    model: str = "llama-3.1-8b-instant",
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-eval-test",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 10,
+            "total_tokens": 25,
+        },
+    }
+
+
+def _write_env(tmp_path: Path, **overrides: str) -> None:
+    config = {
+        "GROQ_API_KEY": "gsk_test_key",
+        "PIPELINE_MODEL": "pipeline-model-test",
+        "JUDGE_MODEL": "judge-model-test",
+        "JUDGE_MODEL_2": "judge-model-2-test",
+        "CACHE_ENABLED": "false",
+        "MAX_VALIDATION_RETRIES": "1",
+        "REQUESTS_PER_MINUTE": "100",
+    }
+    config.update(overrides)
+    (tmp_path / ".env").write_text(
+        "\n".join(f"{k}={v}" for k, v in config.items()),
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(llm_module, "_bucket", None)
+    monkeypatch.setattr(llm_module, "_bucket_rpm", None)
+    set_transport(None)
+    yield
+    set_transport(None)
+
+
+@pytest.mark.parametrize("bad_score", [0, 6, -1])
+def test_judge_score_rejects_values_outside_1_to_5(bad_score: int) -> None:
+    with pytest.raises(ValidationError):
+        JudgeScore(
+            faithfulness=bad_score,
+            coverage=3,
+            tone=4,
+            clarity=5,
+            reason="invalid",
+        )
+
+
+def test_judge_score_retries_via_call_llm_on_out_of_range_and_uses_verbatim_rubric() -> None:
+    draft = Draft(title="Launch", body="Acme launched Widget 2.0 in May.")
+    rubric = "EXACT_RUBRIC_CRITERIA_TEXT_123"
+    bad_payload = json.dumps(
+        {
+            "faithfulness": 6,
+            "coverage": 4,
+            "tone": 4,
+            "clarity": 4,
+            "reason": "out of range",
+        }
+    )
+    good_payload = JudgeScore(
+        faithfulness=5,
+        coverage=4,
+        tone=4,
+        clarity=5,
+        reason="accurate",
+    ).model_dump_json()
+
+    responses = [bad_payload, good_payload]
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    result = score("Acme launched Widget 2.0 in May.", draft, rubric)
+
+    assert result.faithfulness == 5
+    assert len(captured) == 2
+    assert captured[0]["model"] == "judge-model-test"
+    assert captured[0]["temperature"] == 0.0
+    sent_prompt = captured[0]["messages"][0]["content"]
+    assert rubric in sent_prompt
+    assert "baseline" not in sent_prompt.lower()
+    assert "pipeline" not in sent_prompt.lower()
+
+
+def test_judge_score_fails_after_retry_limit_when_still_out_of_range() -> None:
+    draft = Draft(title="Launch", body="Acme launched Widget 2.0.")
+    bad_payload = json.dumps(
+        {
+            "faithfulness": 0,
+            "coverage": 3,
+            "tone": 3,
+            "clarity": 3,
+            "reason": "too low",
+        }
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(bad_payload))
+
+    set_transport(httpx.MockTransport(handler))
+    with pytest.raises(LLMValidationError):
+        score("Source", draft, "Rubric")
+
+
+@pytest.mark.parametrize(
+    ("ab_winner", "ba_winner", "expected"),
+    [
+        ("B", "A", "pipeline"),
+        ("A", "B", "baseline"),
+        ("A", "A", "tie"),
+        ("B", "B", "tie"),
+        ("tie", "A", "tie"),
+        ("B", "tie", "tie"),
+        ("tie", "tie", "tie"),
+    ],
+)
+def test_pairwise_counts_win_only_when_both_orders_agree(
+    ab_winner: str,
+    ba_winner: str,
+    expected: str,
+) -> None:
+    ab = PairwiseResult(winner=ab_winner, reason="ab")  # type: ignore[arg-type]
+    ba = PairwiseResult(winner=ba_winner, reason="ba")  # type: ignore[arg-type]
+    assert resolve_pairwise(ab, ba) == expected
+
+
+def test_judge_compare_uses_judge_model_at_zero_temp() -> None:
+    captured: list[dict[str, Any]] = []
+    expected = PairwiseResult(winner="B", reason="B is more faithful")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(expected.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = compare(
+        "Source text",
+        Draft(title="A", body="Body A"),
+        Draft(title="B", body="Body B"),
+        "Verbatim rubric",
+    )
+
+    assert result == expected
+    assert captured[0]["model"] == "judge-model-test"
+    assert captured[0]["temperature"] == 0.0
+    assert "Verbatim rubric" in captured[0]["messages"][0]["content"]
+
+
+def test_unsupported_numbers_vs_source_catches_invented_number() -> None:
+    source = "Acme launched Widget 2.0 in May for 1,200 beta users with 25% faster charging."
+    draft = Draft(
+        title="Widget 2.0 Launch",
+        body="Acme reached 1200 users with 25% faster charging and 99.9% uptime for 500 teams.",
+    )
+
+    missing = unsupported_numbers_vs_source(source, draft)
+
+    assert missing == ["99.9%", "500"]
+
+
+def test_run_eval_saves_results_with_expected_fields_and_judge2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "evals" / "data").mkdir(parents=True)
+    (tmp_path / "evals" / "data" / "a.txt").write_text(
+        "Acme launched Widget 2.0 in May.",
+        encoding="utf-8",
+    )
+    (tmp_path / "evals" / "data" / "b.txt").write_text(
+        "Beta Corp shipped Gizmo 3.0 in June.",
+        encoding="utf-8",
+    )
+    (tmp_path / "evals" / "rubric.md").write_text(
+        "Score faithfulness, coverage, tone, clarity 1-5.",
+        encoding="utf-8",
+    )
+
+    b_draft = Draft(
+        title="Baseline",
+        body="Acme launched Widget 2.0 in May with 99% satisfaction.",
+    )
+    facts = Facts(
+        summary="Acme launched Widget 2.0 in May.",
+        key_points=["Widget 2.0 launched in May."],
+        entities=[Entity(name="Acme", role="company")],
+        tone="informative",
+        notable_quotes=[],
+    )
+    outline = Outline(
+        sections=[
+            OutlineSection(heading="Launch", purpose="Overview", points_used=[0])
+        ]
+    )
+    p_draft = Draft(title="Pipeline", body="Acme launched Widget 2.0 in May.")
+    critic_report = CriticReport(score=9, issues=[])
+
+    b_score = JudgeScore(faithfulness=2, coverage=4, tone=4, clarity=4, reason="invented 99%")
+    p_score = JudgeScore(faithfulness=5, coverage=4, tone=4, clarity=5, reason="grounded")
+    pw_ab = PairwiseResult(winner="B", reason="B grounded")
+    pw_ba = PairwiseResult(winner="A", reason="A grounded")
+    b_score_j2 = JudgeScore(faithfulness=3, coverage=4, tone=4, clarity=4, reason="j2")
+    p_score_j2 = JudgeScore(faithfulness=5, coverage=4, tone=4, clarity=4, reason="j2")
+
+    responses = [
+        # baseline
+        b_draft.model_dump_json(),
+        # pipeline: extract -> outline -> draft -> critique
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        p_draft.model_dump_json(),
+        critic_report.model_dump_json(),
+        # judge scores (baseline, pipeline)
+        b_score.model_dump_json(),
+        p_score.model_dump_json(),
+        # pairwise (ab, ba)
+        pw_ab.model_dump_json(),
+        pw_ba.model_dump_json(),
+        # judge2 scores (baseline, pipeline)
+        b_score_j2.model_dump_json(),
+        p_score_j2.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    run_eval_main(["--limit", "1", "--judge2"])
+
+    out = capsys.readouterr().out
+    assert "Baseline" in out
+    assert "Pipeline" in out
+    assert "win=1, tie=0, loss=0" in out
+    assert "Judge2 agreement:" in out
+
+    result_files = list((tmp_path / "evals" / "results").glob("run_*.json"))
+    assert len(result_files) == 1
+    data = json.loads(result_files[0].read_text(encoding="utf-8"))
+
+    assert set(data.keys()) == {"timestamp", "rubric_path", "models", "items", "summary"}
+    assert len(data["items"]) == 1
+    item = data["items"][0]
+    assert item["source_file"] == "a.txt"
+    assert item["baseline"]["unsupported_numbers"] == ["99%"]
+    assert item["pipeline"]["unsupported_numbers"] == []
+    assert item["pairwise"]["outcome"] == "pipeline"
+    assert data["summary"]["pairwise"] == {
+        "pipeline_wins": 1,
+        "ties": 0,
+        "baseline_wins": 0,
+    }
+    assert data["summary"]["total_unsupported_numbers"] == {
+        "baseline": 1,
+        "pipeline": 0,
+    }
+    assert "judge2_agreement" in data["summary"]
+
+
+def test_human_export_blind_and_agreement(tmp_path: Path) -> None:
+    run_file = tmp_path / "run_test.json"
+    run_payload = {
+        "items": [
+            {
+                "source_file": "doc1.txt",
+                "baseline": {
+                    "draft": {"title": "B1", "body": "Baseline text 1"},
+                    "scores": {
+                        "faithfulness": 2,
+                        "coverage": 3,
+                        "tone": 4,
+                        "clarity": 4,
+                        "reason": "r",
+                    },
+                },
+                "pipeline": {
+                    "draft": {"title": "P1", "body": "Pipeline text 1"},
+                    "scores": {
+                        "faithfulness": 5,
+                        "coverage": 4,
+                        "tone": 5,
+                        "clarity": 5,
+                        "reason": "r",
+                    },
+                },
+            }
+        ]
+    }
+    run_file.write_text(json.dumps(run_payload), encoding="utf-8")
+
+    blind_csv, key_file = export_blind(run_file)
+    assert blind_csv.exists()
+    assert key_file.exists()
+
+    with blind_csv.open("r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        assert reader.fieldnames == [
+            "id",
+            "source_file",
+            "text",
+            "faithfulness",
+            "coverage",
+            "tone",
+            "clarity",
+        ]
+        rows = list(reader)
+
+    assert len(rows) == 2
+    assert all(row["faithfulness"] == "" for row in rows)
+
+    key_data = json.loads(key_file.read_text(encoding="utf-8"))["entries"]
+    for row in rows:
+        system = key_data[row["id"]]["system"]
+        if system == "baseline":
+            row["faithfulness"] = "2"
+            row["coverage"] = "3"
+            row["tone"] = "4"
+            row["clarity"] = "4"
+        else:
+            row["faithfulness"] = "4"
+            row["coverage"] = "4"
+            row["tone"] = "5"
+            row["clarity"] = "5"
+
+    with blind_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=reader.fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    metrics = agreement(blind_csv)
+    assert metrics["overall_within_1_share"] == 1.0
+    assert metrics["overall_correlation"] == pytest.approx(0.944, abs=0.01)
+    assert metrics["per_criterion"]["faithfulness"]["within_1_share"] == 1.0
+    assert metrics["per_criterion"]["faithfulness"]["correlation"] == pytest.approx(1.0)
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\test_llm.py ===
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+import threading
+from typing import Any
+
+import httpx
+from pydantic import BaseModel
+import pytest
+
+import app.llm as llm_module
+from app.llm import (
+    LLMAuthError,
+    LLMValidationError,
+    TokenBucket,
+    call_llm,
+    get_last_call_meta,
+    set_run_id,
+    set_transport,
+)
+from app.smoke import main as smoke_main
+
+
+class SampleOutput(BaseModel):
+    answer: str
+    score: int
+
+
+class AltOutput(BaseModel):
+    answer: str
+    score: int
+
+
+def _chat_completion_payload(
+    content: str,
+    model: str = "llama-3.3-70b-versatile",
+    prompt_tokens: int = 10,
+    completion_tokens: int = 5,
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+def _write_env(tmp_path: Path, **overrides: str) -> None:
+    config = {
+        "GROQ_API_KEY": "gsk_secret_test_key",
+        "PIPELINE_MODEL": "llama-3.3-70b-versatile",
+        "JUDGE_MODEL": "llama-3.1-8b-instant",
+        "MAX_VALIDATION_RETRIES": "2",
+        "MAX_BACKOFF_RETRIES": "4",
+        "REQUESTS_PER_MINUTE": "20",
+        "CACHE_ENABLED": "true",
+        "STRUCTURED_MODE": "json_schema",
+    }
+    config.update(overrides)
+    (tmp_path / ".env").write_text(
+        "\n".join(f"{k}={v}" for k, v in config.items()),
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(llm_module, "_bucket", None)
+    monkeypatch.setattr(llm_module, "_bucket_rpm", None)
+    set_transport(None)
+    yield
+    set_transport(None)
+
+
+def test_call_llm_success_json_schema(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload('{"answer": "ok", "score": 9}'),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with caplog.at_level(logging.INFO, logger="app.llm"):
+        result = call_llm("Give an answer", SampleOutput)
+
+    assert result == SampleOutput(answer="ok", score=9)
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["model"] == "llama-3.3-70b-versatile"
+    assert captured_bodies[0]["response_format"]["type"] == "json_schema"
+    assert (
+        captured_bodies[0]["response_format"]["json_schema"]["schema"]
+        == SampleOutput.model_json_schema()
+    )
+
+    log_records = [json.loads(r.message) for r in caplog.records if r.name == "app.llm"]
+    assert len(log_records) == 1
+    assert log_records[0]["model"] == "llama-3.3-70b-versatile"
+    assert isinstance(log_records[0]["latency_ms"], float)
+    assert log_records[0]["prompt_tokens"] == 10
+    assert log_records[0]["completion_tokens"] == 5
+    assert log_records[0]["retries_used"] == 0
+    assert log_records[0]["cache_hit"] is False
+
+
+def test_call_llm_json_object_mode(tmp_path: Path) -> None:
+    _write_env(tmp_path, STRUCTURED_MODE="json_object")
+    captured_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload('{"answer": "yes", "score": 7}'),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = call_llm("Evaluate this text", SampleOutput)
+
+    assert result == SampleOutput(answer="yes", score=7)
+    assert captured_bodies[0]["response_format"] == {"type": "json_object"}
+    sent_prompt = captured_bodies[0]["messages"][0]["content"]
+    assert "JSON" in sent_prompt
+    assert "score" in sent_prompt
+    assert "answer" in sent_prompt
+
+
+def test_call_llm_validation_retry_then_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured_prompts: list[str] = []
+    responses = [
+        _chat_completion_payload(
+            '{"answer": "only_answer"}',
+            prompt_tokens=10,
+            completion_tokens=4,
+        ),
+        _chat_completion_payload(
+            '{"answer": "fixed", "score": 8}',
+            prompt_tokens=20,
+            completion_tokens=6,
+        ),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_prompts.append(body["messages"][0]["content"])
+        return httpx.Response(200, json=responses.pop(0))
+
+    set_transport(httpx.MockTransport(handler))
+    with caplog.at_level(logging.INFO, logger="app.llm"):
+        result = call_llm("Score this", SampleOutput)
+
+    assert result == SampleOutput(answer="fixed", score=8)
+    assert len(captured_prompts) == 2
+    assert '{"answer": "only_answer"}' in captured_prompts[1]
+    assert "score" in captured_prompts[1]
+
+    log_record = json.loads(caplog.records[-1].message)
+    assert log_record["retries_used"] == 1
+    assert log_record["prompt_tokens"] == 30
+    assert log_record["completion_tokens"] == 10
+
+
+def test_call_llm_validation_failure_after_limit() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(f"not-json-attempt-{calls}"),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with pytest.raises(LLMValidationError) as exc_info:
+        call_llm("Score this", SampleOutput)
+
+    assert calls == 3  # 1 initial + MAX_VALIDATION_RETRIES (2)
+    assert exc_info.value.raw_output == "not-json-attempt-3"
+    assert "not-json-attempt-3" in str(exc_info.value)
+
+
+def test_call_llm_429_backoff_with_retry_after_then_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleep_calls.append)
+
+    attempt = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "3"},
+                json={"error": {"message": "rate limited"}},
+            )
+        if attempt == 2:
+            return httpx.Response(
+                503,
+                json={"error": {"message": "upstream unavailable"}},
+            )
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload('{"answer": "recovered", "score": 5}'),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = call_llm("Retry test", SampleOutput)
+
+    assert result == SampleOutput(answer="recovered", score=5)
+    assert attempt == 3
+    assert len(sleep_calls) == 2
+    assert sleep_calls[0] == 3.0
+    assert sleep_calls[1] >= 1.0
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_call_llm_auth_error_without_retry(
+    status_code: int,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleep_calls.append)
+
+    attempts = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            status_code,
+            json={"error": {"message": "invalid credentials"}},
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with caplog.at_level(logging.INFO, logger="app.llm"):
+        with pytest.raises(LLMAuthError) as exc_info:
+            call_llm("Auth test", SampleOutput)
+
+    assert attempts == 1
+    assert sleep_calls == []
+    assert "gsk_secret_test_key" not in str(exc_info.value)
+    assert all("gsk_secret_test_key" not in r.message for r in caplog.records)
+
+
+def test_call_llm_cache_hit_and_miss(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    network_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal network_calls
+        network_calls += 1
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(
+                f'{{"answer": "call-{network_calls}", "score": {network_calls}}}'
+            ),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+
+    with caplog.at_level(logging.INFO, logger="app.llm"):
+        first = call_llm("Prompt A", SampleOutput, temperature=0.2)
+        second = call_llm("Prompt A", SampleOutput, temperature=0.2)
+        diff_prompt = call_llm("Prompt B", SampleOutput, temperature=0.2)
+        diff_temp = call_llm("Prompt A", SampleOutput, temperature=0.5)
+        diff_model = call_llm(
+            "Prompt A",
+            SampleOutput,
+            model="llama-3.1-8b-instant",
+            temperature=0.2,
+        )
+        diff_schema = call_llm("Prompt A", AltOutput, temperature=0.2)
+
+    assert first == second == SampleOutput(answer="call-1", score=1)
+    assert diff_prompt.answer == "call-2"
+    assert diff_temp.answer == "call-3"
+    assert diff_model.answer == "call-4"
+    assert diff_schema == AltOutput(answer="call-5", score=5)
+    assert network_calls == 5
+    assert len(list((tmp_path / ".cache").glob("*.json"))) == 5
+
+    logs = [json.loads(r.message) for r in caplog.records if r.name == "app.llm"]
+    assert logs[0]["cache_hit"] is False
+    assert logs[1]["cache_hit"] is True
+    assert logs[1]["prompt_tokens"] == 0
+    assert logs[1]["completion_tokens"] == 0
+
+
+def test_call_llm_skips_cache_when_disabled(tmp_path: Path) -> None:
+    _write_env(tmp_path, CACHE_ENABLED="false")
+    network_calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal network_calls
+        network_calls += 1
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(
+                f'{{"answer": "n-{network_calls}", "score": {network_calls}}}'
+            ),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    first = call_llm("Prompt A", SampleOutput)
+    second = call_llm("Prompt A", SampleOutput)
+
+    assert first.score == 1
+    assert second.score == 2
+    assert network_calls == 2
+    assert not (tmp_path / ".cache").exists()
+
+
+def test_call_llm_throttling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_env(
+        tmp_path,
+        REQUESTS_PER_MINUTE="2",
+        CACHE_ENABLED="false",
+    )
+    now = 100.0
+    sleep_calls: list[float] = []
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleep_calls.append(seconds)
+        now += seconds
+
+    monkeypatch.setattr(llm_module.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(llm_module.time, "sleep", fake_sleep)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload('{"answer": "ok", "score": 1}'),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    call_llm("p1", SampleOutput)
+    call_llm("p2", SampleOutput)
+    call_llm("p3", SampleOutput)
+
+    assert len(sleep_calls) == 1
+    assert sleep_calls[0] == pytest.approx(30.0)
+
+
+def test_token_bucket_thread_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleep_calls: list[float] = []
+    sleep_lock = threading.Lock()
+
+    def record_sleep(seconds: float) -> None:
+        with sleep_lock:
+            sleep_calls.append(seconds)
+
+    monkeypatch.setattr(llm_module.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(llm_module.time, "sleep", record_sleep)
+
+    bucket = TokenBucket(requests_per_minute=2)
+    barrier = threading.Barrier(4)
+
+    def worker() -> None:
+        barrier.wait()
+        bucket.acquire()
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(sleep_calls) == [pytest.approx(30.0), pytest.approx(60.0)]
+
+
+def test_smoke_main_prints_result_latency_and_tokens(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(
+                '{"answer": "hello"}',
+                prompt_tokens=12,
+                completion_tokens=3,
+            ),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    smoke_main()
+
+    out = capsys.readouterr().out
+    assert "hello" in out
+    assert "Latency (ms):" in out
+    assert "prompt_tokens=12" in out
+    assert "completion_tokens=3" in out
+
+
+def test_get_last_call_meta_and_run_id_in_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(
+                '{"answer": "ok", "score": 5}',
+                prompt_tokens=11,
+                completion_tokens=7,
+            ),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    set_run_id("run-abc-123")
+    try:
+        with caplog.at_level(logging.INFO, logger="app.llm"):
+            call_llm("Prompt meta", SampleOutput)
+            meta_miss = get_last_call_meta()
+            call_llm("Prompt meta", SampleOutput)
+            meta_hit = get_last_call_meta()
+    finally:
+        set_run_id(None)
+
+    assert meta_miss is not None
+    assert meta_miss["prompt_tokens"] == 11
+    assert meta_miss["completion_tokens"] == 7
+    assert meta_miss["retries_used"] == 0
+    assert meta_miss["cache_hit"] is False
+    assert meta_miss["run_id"] == "run-abc-123"
+
+    assert meta_hit is not None
+    assert meta_hit["cache_hit"] is True
+    assert meta_hit["prompt_tokens"] == 0
+    assert meta_hit["run_id"] == "run-abc-123"
+
+    logs = [json.loads(r.message) for r in caplog.records if r.name == "app.llm"]
+    assert all(entry["run_id"] == "run-abc-123" for entry in logs)
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\test_orchestrator.py ===
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from app.checks import unsupported_numbers
+import app.llm as llm_module
+from app.llm import set_transport
+from app.orchestrator import final_draft, run_pipeline
+from app.run_pipeline import main as run_pipeline_main
+from app.schemas import (
+    CriticReport,
+    Draft,
+    Entity,
+    Facts,
+    Issue,
+    Outline,
+    OutlineSection,
+)
+from app.stages import critic, reviser
+
+
+def _chat_completion_payload(
+    content: str,
+    model: str = "llama-3.3-70b-versatile",
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-orch-test",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 20,
+            "completion_tokens": 10,
+            "total_tokens": 30,
+        },
+    }
+
+
+def _write_env(tmp_path: Path, **overrides: str) -> None:
+    config = {
+        "GROQ_API_KEY": "gsk_test_key",
+        "PIPELINE_MODEL": "llama-3.3-70b-versatile",
+        "JUDGE_MODEL": "llama-3.1-8b-instant",
+        "CRITIC_MODEL": "critic-model-test",
+        "CACHE_ENABLED": "false",
+        "PASS_SCORE": "8",
+        "MAX_ROUNDS": "3",
+    }
+    config.update(overrides)
+    (tmp_path / ".env").write_text(
+        "\n".join(f"{k}={v}" for k, v in config.items()),
+        encoding="utf-8",
+    )
+
+
+def _sample_facts() -> Facts:
+    return Facts(
+        summary="Acme launched Widget 2.0 in May for 1,200 early users.",
+        key_points=[
+            "Widget 2.0 launched in May.",
+            "Battery life improved by 25% to 24 hours.",
+        ],
+        entities=[Entity(name="Acme", role="manufacturer")],
+        tone="informative",
+        notable_quotes=["Battery life improved by 25%."],
+    )
+
+
+def _sample_outline() -> Outline:
+    return Outline(
+        sections=[
+            OutlineSection(
+                heading="Overview",
+                purpose="Summarize launch and battery gains.",
+                points_used=[0, 1],
+            )
+        ]
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(llm_module, "_bucket", None)
+    monkeypatch.setattr(llm_module, "_bucket_rpm", None)
+    set_transport(None)
+    yield
+    set_transport(None)
+
+
+def test_unsupported_numbers_catches_invented_numbers_and_percentages() -> None:
+    facts = _sample_facts()
+    draft = Draft(
+        title="Widget 2.0 for 1000 Early Users",
+        body=(
+            "Acme launched Widget 2.0 in May for 1200 users with 25% better battery "
+            "lasting 24 hours, reaching 99.5% satisfaction and 50000 signups."
+        ),
+    )
+
+    missing = unsupported_numbers(facts, draft)
+
+    assert "1000" in missing
+    assert "99.5%" in missing
+    assert "50000" in missing
+    # Present in facts (1,200 matches 1200; 2.0, 25%, 24 all appear in facts)
+    assert "2.0" not in missing
+    assert "1200" not in missing
+    assert "25%" not in missing
+    assert "24" not in missing
+
+
+def test_critic_merges_unsupported_numbers_and_lowers_score() -> None:
+    assert critic.PROMPT_VERSION == "v1"
+    assert isinstance(critic.CRITIC_PROMPT, str)
+
+    facts = _sample_facts()
+    draft = Draft(
+        title="Widget 2.0",
+        body="Battery improved by 25% and revenue grew 40%.",
+    )
+    llm_report = CriticReport(score=9, issues=[])
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(llm_report.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    report = critic.critique(facts, draft)
+
+    assert len(captured) == 1
+    assert captured[0]["model"] == "critic-model-test"
+    assert captured[0]["temperature"] == 0.0
+    assert report.score < 8
+    assert len(report.issues) == 1
+    assert report.issues[0].type == "faithfulness"
+    assert report.issues[0].quote == "40%"
+
+
+def test_reviser_calls_pipeline_model_with_issues() -> None:
+    assert reviser.PROMPT_VERSION == "v1"
+    assert isinstance(reviser.REVISE_PROMPT, str)
+
+    facts = _sample_facts()
+    draft = Draft(title="Widget 2.0", body="Revenue grew 40%.")
+    issues = [
+        Issue(
+            type="faithfulness",
+            description="Unsupported percentage.",
+            quote="40%",
+        )
+    ]
+    revised = Draft(title="Widget 2.0", body="Battery life improved by 25%.")
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(revised.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = reviser.revise(facts, draft, issues)
+
+    assert result == revised
+    assert captured[0]["model"] == "llama-3.3-70b-versatile"
+    assert "40%" in captured[0]["messages"][0]["content"]
+
+
+def test_orchestrator_stops_when_score_passes() -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    draft1 = Draft(title="Initial Draft", body="Widget 2.0 launched in May.")
+    report1 = CriticReport(
+        score=6,
+        issues=[Issue(type="coverage", description="Add battery detail", quote="May.")],
+    )
+    draft2 = Draft(
+        title="Revised Draft",
+        body="Widget 2.0 launched in May with 25% better battery for 24 hours.",
+    )
+    report2 = CriticReport(score=9, issues=[])
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft1.model_dump_json(),
+        report1.model_dump_json(),
+        draft2.model_dump_json(),
+        report2.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    state = run_pipeline("Acme launched Widget 2.0 in May.")
+
+    assert state.stop_reason == "passed"
+    assert state.round == 2
+    assert state.drafts == [draft1, draft2]
+    assert state.reports == [report1, report2]
+    assert state.best_index == 1
+    assert final_draft(state) == draft2
+
+
+def test_orchestrator_stops_at_max_rounds_and_records_every_round() -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    draft1 = Draft(title="D1", body="Widget 2.0 launched in May.")
+    draft2 = Draft(title="D2", body="Widget 2.0 launched in May for 1,200 users.")
+    draft3 = Draft(
+        title="D3",
+        body="Widget 2.0 launched in May for 1,200 users with 24 hours battery.",
+    )
+    report1 = CriticReport(
+        score=5,
+        issues=[Issue(type="coverage", description="Missing users", quote="May.")],
+    )
+    report2 = CriticReport(
+        score=6,
+        issues=[Issue(type="coverage", description="Missing battery", quote="users.")],
+    )
+    report3 = CriticReport(
+        score=7,
+        issues=[Issue(type="clarity", description="Polish phrasing", quote="battery.")],
+    )
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft1.model_dump_json(),
+        report1.model_dump_json(),
+        draft2.model_dump_json(),
+        report2.model_dump_json(),
+        draft3.model_dump_json(),
+        report3.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    state = run_pipeline("Source text")
+
+    assert state.stop_reason == "max_rounds"
+    assert state.round == 3
+    assert len(state.drafts) == 3
+    assert len(state.reports) == 3
+    assert state.best_index == 2
+    assert final_draft(state) == draft3
+
+
+def test_orchestrator_keeps_best_draft_when_revision_scores_lower() -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    draft1 = Draft(title="D1", body="Widget 2.0 launched in May.")
+    draft2 = Draft(title="D2", body="Widget 2.0 launched.")
+    draft3 = Draft(title="D3", body="Widget 2.0.")
+    report1 = CriticReport(
+        score=7,
+        issues=[Issue(type="tone", description="Slightly terse", quote="May.")],
+    )
+    report2 = CriticReport(
+        score=4,
+        issues=[Issue(type="coverage", description="Too short", quote="launched.")],
+    )
+    report3 = CriticReport(
+        score=7,  # tie with round 1 -> earliest (index 0) must win
+        issues=[Issue(type="coverage", description="Still terse", quote="2.0.")],
+    )
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft1.model_dump_json(),
+        report1.model_dump_json(),
+        draft2.model_dump_json(),
+        report2.model_dump_json(),
+        draft3.model_dump_json(),
+        report3.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    state = run_pipeline("Source text")
+
+    assert state.stop_reason == "max_rounds"
+    assert state.best_index == 0
+    assert final_draft(state) == draft1
+
+
+def test_run_pipeline_cli_prints_best_draft_and_round_summary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_file = tmp_path / "input.txt"
+    source_file.write_text("Acme launched Widget 2.0 in May.", encoding="utf-8")
+
+    facts = _sample_facts()
+    outline = _sample_outline()
+    draft1 = Draft(title="Initial Draft", body="Widget 2.0 launched in May.")
+    report1 = CriticReport(
+        score=6,
+        issues=[Issue(type="coverage", description="Add details", quote="May.")],
+    )
+    draft2 = Draft(
+        title="Best Final Title",
+        body="Widget 2.0 launched in May with 25% better battery.",
+    )
+    report2 = CriticReport(score=9, issues=[])
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft1.model_dump_json(),
+        report1.model_dump_json(),
+        draft2.model_dump_json(),
+        report2.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    run_pipeline_main([str(source_file)])
+
+    output = capsys.readouterr().out
+    assert "Best Final Title" in output
+    assert "Round 1: score=6, issues=1, latency_ms=" in output
+    assert "Round 2: score=9, issues=0, latency_ms=" in output
+
+
+def test_orchestrator_records_stage_logs_and_respects_log_content(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    draft = Draft(
+        title="Secret Draft Title",
+        body="Widget 2.0 launched in May for 1,200 users with 25% better battery and 24 hours.",
+    )
+    report = CriticReport(score=9, issues=[])
+
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft.model_dump_json(),
+        report.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    with caplog.at_level(logging.INFO, logger="app.orchestrator"):
+        state = run_pipeline("CONFIDENTIAL_SOURCE_TEXT", run_id="run-log-test")
+
+    assert [s.name for s in state.stage_logs] == [
+        "extract",
+        "outline",
+        "draft",
+        "critique",
+    ]
+    assert all(s.tokens == 30 for s in state.stage_logs)
+    assert all(s.retries_used == 0 for s in state.stage_logs)
+    assert state.stage_logs[-1].score == 9
+    assert state.stage_logs[-1].round == 1
+
+    orch_logs = [
+        json.loads(r.message)
+        for r in caplog.records
+        if r.name == "app.orchestrator"
+    ]
+    assert len(orch_logs) == 5  # 4 stages + 1 summary
+    assert all(entry["run_id"] == "run-log-test" for entry in orch_logs)
+    assert orch_logs[-1]["stage"] == "summary"
+    assert orch_logs[-1]["tokens"] == 120
+    assert orch_logs[-1]["score"] == 9
+    assert orch_logs[-1]["round"] == 1
+    raw_logs = "\n".join(r.message for r in caplog.records)
+    assert "CONFIDENTIAL_SOURCE_TEXT" not in raw_logs
+    assert "Secret Draft Title" not in raw_logs
+
+    # Now enable LOG_CONTENT=true
+    _write_env(tmp_path, LOG_CONTENT="true")
+    caplog.clear()
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft.model_dump_json(),
+        report.model_dump_json(),
+    ]
+    with caplog.at_level(logging.INFO, logger="app.orchestrator"):
+        run_pipeline("CONFIDENTIAL_SOURCE_TEXT", run_id="run-log-content")
+
+    raw_logs_with_content = "\n".join(r.message for r in caplog.records)
+    assert "CONFIDENTIAL_SOURCE_TEXT" in raw_logs_with_content
+    assert "Secret Draft Title" in raw_logs_with_content
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\test_stages.py ===
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from app.demo import main as demo_main
+import app.llm as llm_module
+from app.llm import set_transport
+from app.schemas import Draft, Entity, Facts, Outline, OutlineSection
+from app.stages import drafter, extractor, outliner
+
+
+def _chat_completion_payload(
+    content: str,
+    model: str = "llama-3.3-70b-versatile",
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-stage-test",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 25,
+            "completion_tokens": 15,
+            "total_tokens": 40,
+        },
+    }
+
+
+def _write_env(tmp_path: Path, **overrides: str) -> None:
+    config = {
+        "GROQ_API_KEY": "gsk_test_key",
+        "PIPELINE_MODEL": "llama-3.3-70b-versatile",
+        "JUDGE_MODEL": "llama-3.1-8b-instant",
+        "CACHE_ENABLED": "false",
+        "MAX_SOURCE_CHARS": "200",
+    }
+    config.update(overrides)
+    (tmp_path / ".env").write_text(
+        "\n".join(f"{k}={v}" for k, v in config.items()),
+        encoding="utf-8",
+    )
+
+
+def _sample_facts() -> Facts:
+    return Facts(
+        summary="Acme launched Widget 2.0 in May.",
+        key_points=[
+            "Widget 2.0 launched in May.",
+            "Battery life doubled to 24 hours.",
+        ],
+        entities=[Entity(name="Acme", role="manufacturer")],
+        tone="informative",
+        notable_quotes=["Battery life doubled to 24 hours."],
+    )
+
+
+def _sample_outline() -> Outline:
+    return Outline(
+        sections=[
+            OutlineSection(
+                heading="Launch Overview",
+                purpose="Introduce the product launch.",
+                points_used=[0],
+            ),
+            OutlineSection(
+                heading="Battery Improvements",
+                purpose="Highlight the battery upgrade.",
+                points_used=[1],
+            ),
+        ]
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(llm_module, "_bucket", None)
+    monkeypatch.setattr(llm_module, "_bucket_rpm", None)
+    set_transport(None)
+    yield
+    set_transport(None)
+
+
+def test_stage_prompt_versions_and_constants() -> None:
+    assert extractor.PROMPT_VERSION == "v1"
+    assert outliner.PROMPT_VERSION == "v1"
+    assert drafter.PROMPT_VERSION == "v1"
+    assert isinstance(extractor.EXTRACT_PROMPT, str)
+    assert isinstance(outliner.OUTLINE_PROMPT, str)
+    assert isinstance(drafter.DRAFT_PROMPT, str)
+
+
+def test_extract_happy_path() -> None:
+    expected = _sample_facts()
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(expected.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = extractor.extract("Acme launched Widget 2.0 in May.")
+
+    assert result == expected
+    assert len(captured) == 1
+    assert captured[0]["model"] == "llama-3.3-70b-versatile"
+    assert captured[0]["temperature"] == 0.2
+    prompt = captured[0]["messages"][0]["content"]
+    assert "Acme launched Widget 2.0 in May." in prompt
+    assert "ONLY" in prompt
+
+
+def test_extract_rejects_overlong_source(tmp_path: Path) -> None:
+    _write_env(tmp_path, MAX_SOURCE_CHARS="10")
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=_chat_completion_payload("{}"))
+
+    set_transport(httpx.MockTransport(handler))
+
+    with pytest.raises(ValueError, match="MAX_SOURCE_CHARS"):
+        extractor.extract("12345678901")
+
+    assert calls == 0
+
+
+def test_make_outline_happy_path() -> None:
+    facts = _sample_facts()
+    expected = _sample_outline()
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(expected.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = outliner.make_outline(facts)
+
+    assert result == expected
+    assert len(captured) == 1
+    assert captured[0]["model"] == "llama-3.3-70b-versatile"
+    assert captured[0]["temperature"] == 0.2
+    prompt = captured[0]["messages"][0]["content"]
+    assert "Widget 2.0 launched in May." in prompt
+
+
+@pytest.mark.parametrize(
+    "bad_indices",
+    [
+        [-1],
+        [2],
+        [0, 5],
+    ],
+)
+def test_make_outline_rejects_invalid_indices(bad_indices: list[int]) -> None:
+    facts = _sample_facts()  # 2 key_points -> valid indices 0, 1
+    bad_outline = Outline(
+        sections=[
+            OutlineSection(
+                heading="Bad Section",
+                purpose="Uses invalid index.",
+                points_used=bad_indices,
+            )
+        ]
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(bad_outline.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with pytest.raises(ValueError, match="out-of-range point index"):
+        outliner.make_outline(facts)
+
+
+def test_make_outline_rejects_index_when_key_points_empty() -> None:
+    facts = Facts(
+        summary="Empty points.",
+        key_points=[],
+        entities=[],
+        tone="neutral",
+        notable_quotes=[],
+    )
+    bad_outline = Outline(
+        sections=[
+            OutlineSection(
+                heading="Intro",
+                purpose="Test empty key_points.",
+                points_used=[0],
+            )
+        ]
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(bad_outline.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with pytest.raises(ValueError, match="empty"):
+        outliner.make_outline(facts)
+
+
+def test_write_draft_happy_path() -> None:
+    facts = _sample_facts()
+    outline = _sample_outline()
+    expected = Draft(
+        title="Acme Launches Widget 2.0",
+        body="Acme launched Widget 2.0 in May, doubling battery life to 24 hours.",
+    )
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload(expected.model_dump_json()),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = drafter.write_draft(facts, outline)
+
+    assert result == expected
+    assert len(captured) == 1
+    assert captured[0]["model"] == "llama-3.3-70b-versatile"
+    assert captured[0]["temperature"] == 0.6
+    prompt = captured[0]["messages"][0]["content"]
+    assert "Launch Overview" in prompt
+    assert "Widget 2.0 launched in May." in prompt
+
+
+def test_demo_runs_three_stages_and_prints_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_file = tmp_path / "article.txt"
+    source_file.write_text("Acme launched Widget 2.0 in May.", encoding="utf-8")
+
+    facts = _sample_facts()
+    outline = _sample_outline()
+    draft = Draft(title="Widget 2.0 Launch", body="Body grounded in facts.")
+    responses = [
+        facts.model_dump_json(),
+        outline.model_dump_json(),
+        draft.model_dump_json(),
+    ]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_completion_payload(responses.pop(0)))
+
+    set_transport(httpx.MockTransport(handler))
+    demo_main([str(source_file)])
+
+    output = capsys.readouterr().out
+    assert json.loads(facts.model_dump_json())["summary"] in output
+    assert "Launch Overview" in output
+    assert "Widget 2.0 Launch" in output
+=== C:\Dev\AI-Backend\Content-Pipeline\tests\__init__.py ===
+
+=== C:\Dev\AI-Backend\Content-Pipeline\.env.example ===
+# Groq API key for LLM calls (required)
+GROQ_API_KEY=
+
+# Model used for pipeline generation stages (required)
+PIPELINE_MODEL=
+
+# Primary model used for evaluation judging (required)
+JUDGE_MODEL=
+
+# Optional secondary model for --judge2 scoring agreement
+JUDGE_MODEL_2=
+
+# Model used by the critic stage (defaults to PIPELINE_MODEL)
+CRITIC_MODEL=
+
+# Minimum critic score (1-10) required to pass without further revision (default 8)
+PASS_SCORE=
+
+# Maximum number of critique/revision rounds (default 3)
+MAX_ROUNDS=
+
+# Maximum allowed source text length in characters (default 20000)
+MAX_SOURCE_CHARS=
+
+# Maximum concurrent /generate API requests allowed (default 2)
+MAX_CONCURRENT_RUNS=
+
+# Set to true to include source and draft content in logs (default false)
+LOG_CONTENT=
+=== C:\Dev\AI-Backend\Content-Pipeline\AGENTS.md ===
+You are implementing a module of a multi-agent content pipeline in Python 3.11.
+Rules: implement ONLY what the spec says. No extra features, no new dependencies
+without asking. Use type hints and Pydantic v2. Keep functions small and pure
+where possible. Write pytest tests for every module. Before coding, give a short
+plan; after coding, list the files changed and anything you assumed.
+
+Package manager is uv. Never use pip or requirements.txt. Add dependencies with
+`uv add`, run code with `uv run`. Do not edit uv.lock by hand.
+=== C:\Dev\AI-Backend\Content-Pipeline\pyproject.toml ===
+[project]
+name = "content-pipeline"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Yash Kumar Singh", email = "syashkumar860@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.165.2",
+    "groq>=1.7.0",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "tenacity>=9.2.1",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+content-pipeline = "content_pipeline:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "live: optional live tests that call external APIs (skipped unless RUN_LIVE_TESTS=1)",
+]
+=== C:\Dev\AI-Backend\Content-Pipeline\README.md ===
+# Content Pipeline
+
+Multi-agent content generation pipeline with structured extraction, outlining, drafting, critique/revision loops, evaluation harness, and FastAPI service.
+
+## Requirements
+
+- Python 3.11+
+- [uv](https://docs.astral.sh/uv/)
+- A Groq API key
+
+## Setup
+
+1. Install dependencies:
+   ```bash
+   uv sync
+   ```
+2. Copy `.env.example` to `.env` and fill in your configuration values (`GROQ_API_KEY`, `PIPELINE_MODEL`, `JUDGE_MODEL`, and any optional overrides):
+   ```bash
+   cp .env.example .env
+   ```
+
+## How to run
+
+- **Demo (3-stage extract -> outline -> draft):**
+  ```bash
+  uv run python -m app.demo path/to/file.txt
+  ```
+- **Pipeline (with critique and revision loop):**
+  ```bash
+  uv run python -m app.run_pipeline path/to/file.txt
+  ```
+- **API (FastAPI server with `/health` and `/generate`):**
+  ```bash
+  uv run uvicorn app.api:app --reload
+  ```
+- **Evals (baseline vs pipeline on `evals/data/*.txt`):**
+  ```bash
+  uv run python -m evals.run_eval
+  uv run python -m evals.run_eval --limit 2 --judge2
+  ```
+- **Tests:**
+  ```bash
+  uv run pytest
+  ```
+  To include the optional live smoke test:
+  ```bash
+  RUN_LIVE_TESTS=1 uv run pytest -m live
+  ```
+
+## Project structure
+
+```text
+app/
+  __init__.py
+  api.py             # FastAPI service (/health, /generate)
+  baseline.py        # Single-call baseline generator and CLI
+  checks.py          # Source length and deterministic number checks
+  config.py          # Pydantic v2 settings loaded from .env
+  demo.py            # 3-stage pipeline CLI
+  llm.py             # Groq client, validation/backoff retries, rate limit, cache, logging
+  orchestrator.py    # Multi-round pipeline loop and stage logging
+  run_pipeline.py    # Full pipeline CLI
+  schemas.py         # Pydantic v2 data schemas
+  smoke.py           # Minimal live smoke check CLI
+  stages/
+    __init__.py
+    extractor.py     # Source -> Facts
+    outliner.py      # Facts -> Outline
+    drafter.py       # Facts + Outline -> Draft
+    critic.py        # Facts + Draft -> CriticReport
+    reviser.py       # Facts + Draft + Issues -> Draft
+evals/
+  data/              # Input .txt evaluation sources
+  human.py           # Blind CSV export and human-judge agreement metrics
+  judge.py           # Pointwise scoring and pairwise comparison
+  rubric.md          # Evaluation rubric
+  run_eval.py        # Evaluation runner CLI
+tests/
+  test_api.py
+  test_baseline.py
+  test_config.py
+  test_edge_cases.py
+  test_evals.py
+  test_llm.py
+  test_orchestrator.py
+  test_stages.py
+```
+
+## Architecture
+
+TODO (author will write)
+
+## Results
+
+TODO (author will write)
+
+## What failed and how I fixed it
+
+TODO (author will write)
+
+## Limitations
+
+TODO (author will write)
+
+## Next steps
+
+TODO (author will write)
+ 

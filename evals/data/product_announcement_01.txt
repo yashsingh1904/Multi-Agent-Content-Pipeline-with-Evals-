@@ -1,0 +1,11 @@
+Today we are announcing VoltGrid OS 3.2 for commercial rooftop solar installers, bringing faster inverter diagnostics, automated shading alerts, and simplified fleet billing. In internal bench tests across 140 commercial sites, alert latency improved by up to 40%, dropping from 5 minutes to around 3 minutes under normal cellular coverage (results may vary depending on local signal strength).
+
+Key updates in release 3.2:
+- Live string-fault detection for compatible 10 kW and 25 kW three-phase inverters. Note: single-phase residential inverters are not supported in this release.
+- Automated monthly PDF energy reports delivered on the 1st of each month.
+- Beta battery-health forecasting for lithium-iron-phosphate packs; predictions are experimental estimates and should not replace annual technician inspections.
+- Offline diagnostic log buffering for up to 72 hours during gateway outages.
+
+Pricing changes take effect on 1 July. The Fleet Starter tier remains at Rs 2,400 per site per month, while Fleet Pro increases from Rs 4,500 to Rs 5,200 per site per month. Existing annual subscribers keep their current rate until renewal.
+
+VoltGrid OS 3.2 is available today for Fleet Pro customers and rolls out to Fleet Starter accounts over the next 2 weeks. A dedicated mobile installer app is planned for Q4, though no firm release date has been set.

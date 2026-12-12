@@ -1,0 +1,11 @@
+How to Safely Rotate PostgreSQL Passwords Without Downtime
+
+Rotating database credentials on a live service can trigger connection drops if old and new secrets are swapped in a single step. A dual-role rotation pattern avoids downtime by letting old and new credentials overlap during deployment.
+
+Step 1: Create a second login role instead of overwriting the active one. For example, alongside `app_user_a`, create `app_user_b` with identical schema privileges and a 32-character random password. Grant `app_user_b` membership in the shared owner group so table ownership never blocks queries.
+
+Step 2: Update your application secret store to use `app_user_b` and perform a rolling restart of worker processes. Keep `app_user_a` active while running containers drain in-flight requests—typically 5 to 15 minutes depending on your longest background job.
+
+Step 3: Query `pg_stat_activity` to confirm zero active sessions remain under `app_user_a`. Never run `DROP ROLE` blindly; first verify `SELECT count(*) FROM pg_stat_activity WHERE usename = 'app_user_a'` returns `0`.
+
+Step 4: Revoke `LOGIN` (`ALTER ROLE app_user_a NOLOGIN`) for at least 24 hours before dropping or reusing it on the next 90-day cycle. Note: this pattern assumes connection pools respect secret reloads; hardcoded credentials in cron scripts must be updated separately.

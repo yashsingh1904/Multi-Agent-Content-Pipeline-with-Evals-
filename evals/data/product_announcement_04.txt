@@ -1,0 +1,8 @@
+Announcing RoutePulse 4.0, our fleet dispatch console built for intra-city courier cooperatives and cold-chain vans. RoutePulse 4.0 adds multi-stop route re-sequencing, fuel anomaly flags, and digital proof-of-delivery signatures. In a 30-day pilot across 18 delivery hubs, dispatchers reported an estimated 14% drop in empty return kilometers, though results varied widely across dense downtown zones.
+
+Release 4.0 details:
+- Automatic traffic re-routing every 10 minutes for vehicles equipped with our OBD-II cellular tracker; legacy 2G trackers are no longer supported after 30 September.
+- Driver mobile companion update (Android 11 and newer) with offline signature capture for up to 50 stops; iOS support is still in private beta with 12 test fleets and has no public launch date.
+- Fuel-card import connectors work with 3 major fuel networks today, with two regional networks under review.
+
+Starting 1 August, standard fleet pricing shifts from Rs 350 to Rs 425 per active vehicle per month, while annual pre-paid contracts stay at Rs 350 until their term ends. Cooperatives with fewer than 10 vehicles qualify for a capped Rs 300 starter rate for 12 months. Automated customs manifest exports are planned for late this year and are not included in 4.0.

@@ -1,0 +1,7 @@
+ok so quick note frm ops desk abt the tuesday night power cut in block C,, sorry for typos typing on phone while waitng for elevator lol.
+
+at approx 9:15 PM main breaker #3 tripped cuz HVAC chiller motor drew 142 amps instead of normal 95 amps?? backup diesel genrator kicked in after 45 seconds which is good EXCEPT lab room 204 sockets stayed dead for like 28 mins!! why? turns out someone plugged 4 space heaters + old autoclave onto circuit B-12 which isn't on the UPS/genny bus smh.
+
+fridge temp in cryo bay rose frm 4.0 C to 6.8 C before power came back at 9:43 PM. luckily NO samples spoiled according to shift lead Ananya (preliminary check only, QA still has to sign log sheet tomorrow morning).
+
+repair quote from Zenith Electric is maybe Rs 18,500 to rewind starter coil + Rs 4,200 for new relay, NOT approved by finance yet. plz tell teams NOT to run autoclave after 6 PM til Friday inspection finishes!! also dont tell client we replaced the whole generator—we didnt, only the relay & starter.

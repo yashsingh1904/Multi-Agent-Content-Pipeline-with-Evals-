@@ -1,0 +1,9 @@
+We are introducing ClearAir Desk Mini, a compact tabletop particulate purifier engineered for study rooms and small offices up to 180 square feet. Using a dual-layer HEPA H13 cartridge and a brushless DC fan, ClearAir Desk Mini circulates room air 4 times per hour on Turbo setting while drawing 18 watts at full load.
+
+Product highlights and tested limits:
+- Whisper sleep mode measures 24 decibels at a 1-meter distance in our acoustic chamber; noise levels in furnished bedrooms were not independently certified.
+- True-particle optical sensor updates PM2.5 readings every 3 seconds, though accuracy may drift in rooms above 80% relative humidity without wiping the lens monthly.
+- Filter life indicator estimates 2,200 operating hours (roughly 6 months at 12 hours per day), depending on local dust load.
+- Optional USB-C power telemetry cable is in limited beta and ships separately next quarter, not inside the launch box.
+
+ClearAir Desk Mini opens for pre-order today at Rs 5,499, with replacement HEPA cartridges priced at Rs 1,199 each. Initial shipments of 2,000 units are scheduled to dispatch starting 10 June, though delivery dates are estimates and exclude remote hill regions. Smart home voice integration is planned for a future hardware revision and is not present on this model.

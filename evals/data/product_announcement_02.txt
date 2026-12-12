@@ -1,0 +1,11 @@
+Meet LedgerLite 1.8, our bookkeeping update designed for independent retail shops and neighborhood pharmacies. This release introduces faster barcode invoice imports, GST summary reconciliation, and multi-branch stock alerts. According to our internal QA benchmarks, batch CSV imports ran 2.5x faster on 10,000-line spreadsheets, though real-world speed depends on computer memory and disk performance.
+
+What is included in LedgerLite 1.8:
+- Automated HSN code suggestions during invoice entry, reaching 88% accuracy in our unverified internal sample of 1,500 product SKUs; users must still verify tax slabs before filing.
+- Real-time low-stock thresholds across up to 5 connected retail counters.
+- Beta WhatsApp receipt sharing for registered business numbers; image attachments are not supported yet, only plain-text summaries.
+- Role-based cashier permissions with an audit log retained for 180 days.
+
+The Single-Shop plan stays free for up to 300 invoices per month. The Multi-Counter plan is priced at Rs 799 per month, up from Rs 649 for new signups starting 15 May, while existing monthly subscribers remain on Rs 649 for 6 months.
+
+LedgerLite 1.8 is live today on Windows and macOS desktop apps. A Linux desktop build and automated bank-feed sync are still under evaluation and have not been scheduled for release.

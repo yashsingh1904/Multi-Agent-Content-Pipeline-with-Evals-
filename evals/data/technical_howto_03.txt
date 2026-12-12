@@ -1,0 +1,11 @@
+Setting Up Content-Addressable Disk Caching in Python
+
+Repeated LLM or API calls during evaluation runs can waste both money and rate-limit budget when inputs stay unchanged. A lightweight content-addressable disk cache solves this using standard-library `hashlib` and `pathlib`.
+
+First, define a canonical cache key from every parameter that affects the output: prompt text, model identifier, temperature, and target schema name. Join these values with a null-byte delimiter and hash the UTF-8 bytes with SHA-256 to produce a 64-character hexadecimal filename such as `.cache/abcdef.json`.
+
+Second, skip the cache read and write whenever `CACHE_ENABLED` is `false`, or when testing non-deterministic temperature values above `0.0` where fresh samples are explicitly desired. Never include API keys or secrets inside the key payload or saved file.
+
+Third, write serialized JSON atomically when possible or catch `OSError` and `ValidationError` on reads so a corrupted half-written file simply falls back to a cache miss instead of crashing the pipeline. Keep cache directories out of version control by adding `.cache/` to `.gitignore`.
+
+Caution: changing a system prompt constant without bumping `PROMPT_VERSION` or including the full rendered prompt in the hash can return stale cached responses from older prompt revisions.

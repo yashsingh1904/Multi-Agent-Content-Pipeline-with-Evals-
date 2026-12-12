@@ -6,6 +6,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
+import groq
 import httpx
 from pydantic import BaseModel
 import pytest
@@ -465,3 +466,83 @@ def test_get_last_call_meta_and_run_id_in_log(
 
     logs = [json.loads(r.message) for r in caplog.records if r.name == "app.llm"]
     assert all(entry["run_id"] == "run-abc-123" for entry in logs)
+
+
+def test_call_llm_retries_groq_json_validate_failed_then_succeeds() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Failed to validate JSON.",
+                        "type": "invalid_request_error",
+                        "code": "json_validate_failed",
+                        "failed_generation": "",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json=_chat_completion_payload('{"answer": "ok", "score": 9}'),
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    result = call_llm("Test prompt", SampleOutput)
+
+    assert calls == 2
+    assert result == SampleOutput(answer="ok", score=9)
+
+
+def test_call_llm_raises_validation_error_after_json_validate_failed_limit() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Failed to validate JSON.",
+                    "type": "invalid_request_error",
+                    "code": "json_validate_failed",
+                    "failed_generation": "{broken",
+                }
+            },
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with pytest.raises(LLMValidationError) as exc_info:
+        call_llm("Test prompt", SampleOutput)
+
+    assert calls == 3
+    assert exc_info.value.raw_output == "{broken"
+
+
+def test_call_llm_does_not_retry_other_400_bad_request() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Invalid model.",
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                }
+            },
+        )
+
+    set_transport(httpx.MockTransport(handler))
+    with pytest.raises(groq.BadRequestError):
+        call_llm("Test prompt", SampleOutput)
+
+    assert calls == 1

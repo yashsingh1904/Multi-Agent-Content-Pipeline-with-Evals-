@@ -1,0 +1,7 @@
+Quarterly Environmental Sensor Calibration Notice
+
+This bulletin summarizes air-quality telemetry recorded at the Riverside Industrial Monitoring Station from 1 January to 31 March. Automated dashboard exports posted on 2 April initially reported a quarterly mean PM2.5 reading of 46.8 micrograms per cubic meter and 14 days exceeding the 60 microgram national threshold.
+
+Post-audit correction: A firmware regression on Sensor Unit B (installed 18 February) multiplied raw optical counts by a factor of 1.25 for 26 days until field technicians recalibrated the laser housing on 16 March. After removing the biased Sensor B window and recomputing against co-located gravimetric filter samples from Reference Station A, the verified quarterly mean PM2.5 level is 38.4 micrograms per cubic meter, with 8 exceedance days—not 14.
+
+All raw CSV downloads dated before 4 April should be discarded. Peak hourly readings still occurred on 21 January (94 micrograms per cubic meter) during calm winter fog, and that day's measurement is unaffected by the Sensor B bug. Final lab sign-off for March filter weights is provisional and expected by 20 April.

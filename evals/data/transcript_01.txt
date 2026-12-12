@@ -1,0 +1,7 @@
+So, uh, yeah, let me walk through what actually happened during the warehouse migration last weekend. Basically, we thought we had, like, 48 hours of clean downtime, right? Turns out, nope—more like 36 hours because the third-party freight carrier showed up 12 hours late on Friday night.
+
+Anyway, we had 14 staff members and 6 temporary loaders on site. The first big hiccup was, uh, the barcode scanners! Two out of our 8 handheld scanners refused to sync with the new inventory server, you know, just spinning forever. So Rohan had to export CSV batches onto a laptop every 30 minutes. Super clunky, honestly, but it kept pallets moving.
+
+By Saturday evening we'd moved maybe 78% of the dry-goods SKUs—around 4,200 boxes total. Cold-storage items stayed at the old facility because the new walk-in chiller compressor tripped twice and hovered around 7 degrees Celsius instead of the required 2 degrees. So, yeah, cold goods won't move until an electrician replaces the relay, probably next Wednesday, though nothing is locked in yet.
+
+Overall, nobody got hurt, zero pallets were lost—well, one box of ceramic mugs broke, actually—and we stayed within the Rs 95,000 overtime cap, spending roughly Rs 88,500. Biggest lesson? Test scanner firmware a week early, not on moving night.
